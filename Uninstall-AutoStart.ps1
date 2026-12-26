@@ -1,23 +1,29 @@
 $ErrorActionPreference = "Stop"
 
+$taskName = "YearGridWidget"
+try {
+    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+        Write-Output "Removed Scheduled Task '$taskName'."
+    }
+} catch {}
+
 $startup = [Environment]::GetFolderPath("Startup")
-$lnkPath = Join-Path $startup "YearGridWallpaper.lnk"
-
-if (Test-Path -LiteralPath $lnkPath) {
-    Remove-Item -LiteralPath $lnkPath -Force
-    Write-Output "Removed auto-start shortcut: $lnkPath"
-} else {
-    Write-Output "Auto-start shortcut not found."
+foreach ($name in @("YearGridWidget.lnk", "YearGridWallpaper.lnk")) {
+    $lnk = Join-Path $startup $name
+    if (Test-Path -LiteralPath $lnk) {
+        Remove-Item -LiteralPath $lnk -Force
+        Write-Output "Removed Startup shortcut: $lnk"
+    }
 }
 
-$procs = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+Get-Process -Name "YearGridWidget" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+$oldProcs = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like "*Watch-YearGrid.ps1*" }
-
-foreach ($p in $procs) {
+foreach ($p in $oldProcs) {
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-    Write-Output "Stopped watcher process (PID $($p.ProcessId))."
 }
 
-if (-not $procs) {
-    Write-Output "No running watcher process found."
-}
+Write-Output "YearGridWidget stopped and auto-start removed."
