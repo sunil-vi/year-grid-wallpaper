@@ -140,6 +140,9 @@ namespace YearGridWidget
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetProcessInformation(IntPtr hProcess, int ProcessInformationClass, ref PROCESS_POWER_THROTTLING_STATE ProcessInformation, int ProcessInformationSize);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
         public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
 
@@ -152,7 +155,9 @@ namespace YearGridWidget
 
         public const long WS_EX_TRANSPARENT = 0x00000020L;
         public const long WS_EX_TOOLWINDOW = 0x00000080L;
+        public const long WS_EX_LAYERED = 0x00080000L;
         public const long WS_EX_NOACTIVATE = 0x08000000L;
+        public const uint LWA_ALPHA = 0x00000002;
 
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
@@ -326,9 +331,9 @@ namespace YearGridWidget
         private readonly Color _cGlow1Dim = Color.FromArgb(24, 0x39, 0xd3, 0x53);
         private readonly Color _cGlow2 = Color.FromArgb(25, 0x39, 0xd3, 0x53);
         private readonly Color _cCellStroke = Color.FromArgb(14, 255, 255, 255);
-        private readonly Color _cTextPrimary = ColorTranslator.FromHtml("#e6edf3");
-        private readonly Color _cTextMuted = ColorTranslator.FromHtml("#7d8590");
-        private readonly Color _cTextDim = ColorTranslator.FromHtml("#545d68");
+        private readonly Color _cTextPrimary = ColorTranslator.FromHtml("#f0f6fc");
+        private readonly Color _cTextMuted = ColorTranslator.FromHtml("#a5b1bd");
+        private readonly Color _cTextDim = ColorTranslator.FromHtml("#8b949e");
         private readonly Color _cTodayBorder = Color.FromArgb(235, 0xe6, 0xed, 0xf3);
 
         private readonly SolidBrush _bBg;
@@ -463,6 +468,101 @@ namespace YearGridWidget
             return path;
         }
 
+        private static Color BlendColor(Color bg, Color fg, float t)
+        {
+            if (t <= 0f) return bg;
+            if (t >= 1f) return fg;
+            int r = (int)Math.Round(bg.R + (fg.R - bg.R) * t);
+            int g = (int)Math.Round(bg.G + (fg.G - bg.G) * t);
+            int b = (int)Math.Round(bg.B + (fg.B - bg.B) * t);
+            return Color.FromArgb(255, r, g, b);
+        }
+
+        private static void DrawRoundedRectProgress(Graphics g, Pen pen, float x, float y, float w, float h, float r, float progress)
+        {
+            if (progress <= 0.001f) return;
+            if (progress >= 0.999f)
+            {
+                using (var full = RoundedRect(x, y, w, h, r)) g.DrawPath(pen, full);
+                return;
+            }
+            float cr = Math.Min(r, Math.Min(w / 2f, h / 2f));
+            float d = cr * 2f;
+            float topStraight = Math.Max(0f, w - d);
+            float sideStraight = Math.Max(0f, h - d);
+            float halfTop = topStraight / 2f;
+            float arcLen = (float)(Math.PI * 0.5 * cr);
+            float totalLen = 2f * (topStraight + sideStraight) + 4f * arcLen;
+            float rem = totalLen * Math.Min(1f, Math.Max(0f, progress));
+
+            using (var path = new GraphicsPath())
+            {
+                // 1. Top-right half
+                if (rem > 0f && halfTop > 0f)
+                {
+                    float seg = Math.Min(rem, halfTop);
+                    path.AddLine(x + w / 2f, y, x + w / 2f + seg, y);
+                    rem -= seg;
+                }
+                // 2. Top-right arc (-90 -> 0)
+                if (rem > 0f && arcLen > 0f)
+                {
+                    float seg = Math.Min(rem, arcLen);
+                    path.AddArc(x + w - d, y, d, d, -90f, 90f * (seg / arcLen));
+                    rem -= seg;
+                }
+                // 3. Right edge
+                if (rem > 0f && sideStraight > 0f)
+                {
+                    float seg = Math.Min(rem, sideStraight);
+                    path.AddLine(x + w, y + cr, x + w, y + cr + seg);
+                    rem -= seg;
+                }
+                // 4. Bottom-right arc (0 -> 90)
+                if (rem > 0f && arcLen > 0f)
+                {
+                    float seg = Math.Min(rem, arcLen);
+                    path.AddArc(x + w - d, y + h - d, d, d, 0f, 90f * (seg / arcLen));
+                    rem -= seg;
+                }
+                // 5. Bottom edge
+                if (rem > 0f && topStraight > 0f)
+                {
+                    float seg = Math.Min(rem, topStraight);
+                    path.AddLine(x + w - cr, y + h, x + w - cr - seg, y + h);
+                    rem -= seg;
+                }
+                // 6. Bottom-left arc (90 -> 180)
+                if (rem > 0f && arcLen > 0f)
+                {
+                    float seg = Math.Min(rem, arcLen);
+                    path.AddArc(x, y + h - d, d, d, 90f, 90f * (seg / arcLen));
+                    rem -= seg;
+                }
+                // 7. Left edge
+                if (rem > 0f && sideStraight > 0f)
+                {
+                    float seg = Math.Min(rem, sideStraight);
+                    path.AddLine(x, y + h - cr, x, y + h - cr - seg);
+                    rem -= seg;
+                }
+                // 8. Top-left arc (180 -> 270)
+                if (rem > 0f && arcLen > 0f)
+                {
+                    float seg = Math.Min(rem, arcLen);
+                    path.AddArc(x, y, d, d, 180f, 90f * (seg / arcLen));
+                    rem -= seg;
+                }
+                // 9. Top-left half
+                if (rem > 0f && halfTop > 0f)
+                {
+                    float seg = Math.Min(rem, halfTop);
+                    path.AddLine(x + cr, y, x + cr + seg, y);
+                }
+                g.DrawPath(pen, path);
+            }
+        }
+
         private static string FormatRemaining(TimeSpan ts, bool includeSeconds)
         {
             if (ts.TotalSeconds < 0) ts = TimeSpan.Zero;
@@ -491,18 +591,18 @@ namespace YearGridWidget
             if (_fYearTitle != null && Math.Abs(_fontScale - s) < 0.0001f) return;
             DisposeFonts();
             _fYearTitle = new Font(_sansName, 38f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fHeaderSub = new Font(_monoName, 14f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fHeaderSub = new Font(_monoName, 16f * s, FontStyle.Regular, GraphicsUnit.Pixel);
             _fClock = new Font(_monoName, 38f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fClockSec = new Font(_monoName, 22f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fClockTz = new Font(_monoName, 13f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fAxisLabel = new Font(_sansName, 13.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fLegend = new Font(_monoName, 12.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fProgLabel = new Font(_monoName, 13f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fProgBig = new Font(_monoName, 20f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fProgRight = new Font(_monoName, 14f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fSubLabel = new Font(_monoName, 12f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fSubVal = new Font(_monoName, 12.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fQuote = new Font(_monoName, 13.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fClockSec = new Font(_monoName, 23f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fClockTz = new Font(_monoName, 15f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fAxisLabel = new Font(_sansName, 15f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fLegend = new Font(_monoName, 14.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fProgLabel = new Font(_monoName, 15f * s, FontStyle.Bold, GraphicsUnit.Pixel);
+            _fProgBig = new Font(_monoName, 21f * s, FontStyle.Bold, GraphicsUnit.Pixel);
+            _fProgRight = new Font(_monoName, 16f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fSubLabel = new Font(_monoName, 14f * s, FontStyle.Bold, GraphicsUnit.Pixel);
+            _fSubVal = new Font(_monoName, 14.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fQuote = new Font(_monoName, 15.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
 
             _pCardBorder.Width = 1.2f * s;
             _pTrackBorder.Width = 1.0f * s;
@@ -580,25 +680,25 @@ namespace YearGridWidget
 
             float gridW = totalCols * cellStep - cellGap;
             float gridH = 7f * cellStep - cellGap;
-            float dayLabelW = 48f * s;
+            float dayLabelW = 54f * s;
             float cardPadX = 36f * s;
             float cardPadTop = 26f * s;
-            float monthLabelH = 28f * s;
+            float monthLabelH = 32f * s;
             float legendGap = 22f * s;
-            float legendH = 24f * s;
-            float cardPadBot = 22f * s;
+            float legendH = 26f * s;
+            float cardPadBot = 24f * s;
 
             _cardW = cardPadX + dayLabelW + gridW + cardPadX;
             float cardH = cardPadTop + monthLabelH + gridH + legendGap + legendH + cardPadBot;
 
             _headerH = 64f * s;
-            float gapHeaderCard = 26f * s;
-            float gapCardProg = 32f * s;
-            float yearProgH = 52f * s;
+            float gapHeaderCard = 24f * s;
+            float gapCardProg = 30f * s;
+            float yearProgH = 56f * s;
             float gapProgSubs = 26f * s;
-            float subProgH = 48f * s;
-            float gapSubsQuote = 52f * s;
-            float quoteH = 22f * s;
+            float subProgH = 52f * s;
+            float gapSubsQuote = 50f * s;
+            float quoteH = 24f * s;
 
             float totalBlockH = _headerH + gapHeaderCard + cardH + gapCardProg + yearProgH + gapProgSubs + subProgH + gapSubsQuote + quoteH;
             float taskbarSafe = 68f * s;
@@ -611,7 +711,8 @@ namespace YearGridWidget
             _g.SmoothingMode = SmoothingMode.AntiAlias;
             _g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             _g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            _g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            _g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            _g.TextContrast = 2;
             _g.CompositingQuality = CompositingQuality.HighQuality;
 
             _g.Clear(_cBg);
@@ -677,9 +778,15 @@ namespace YearGridWidget
                     {
                         int daysAgo = (todayDate - date).Days;
                         float ratio = 1f - (float)daysAgo / Math.Max(1f, dayOfYear - 1);
-                        SolidBrush b = ratio >= 0.75f ? _bGreens[3] : (ratio >= 0.50f ? _bGreens[2] : (ratio >= 0.25f ? _bGreens[1] : _bGreens[0]));
-                        _g.FillPath(b, cellPath);
-                        _g.DrawPath(_pPassedBorder, cellPath);
+                        float opacity = 0.18f + 0.82f * ratio;
+                        Color fillCol = BlendColor(_cBg, _cGreen4, opacity);
+                        int borderAlpha = (int)Math.Round(8f + 16f * ratio);
+                        using (var b = new SolidBrush(fillCol))
+                        using (var p = new Pen(Color.FromArgb(borderAlpha, 255, 255, 255), 0.8f * s))
+                        {
+                            _g.FillPath(b, cellPath);
+                            _g.DrawPath(p, cellPath);
+                        }
                     }
                     else if (date == todayDate)
                     {
@@ -730,12 +837,14 @@ namespace YearGridWidget
             }
 
             cursorX -= 22f * s;
-            for (int i = 3; i >= 0; i--)
+            float[] rampStops = { 0.18f, 0.38f, 0.59f, 0.80f, 1.00f };
+            for (int i = rampStops.Length - 1; i >= 0; i--)
             {
                 cursorX -= lCell;
                 using (var sp = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
+                using (var sb = new SolidBrush(BlendColor(_cBg, _cGreen4, rampStops[i])))
                 {
-                    _g.FillPath(_bGreens[i], sp);
+                    _g.FillPath(sb, sp);
                     _g.DrawPath(_pPassedBorder, sp);
                 }
                 if (i > 0) cursorX -= lGap;
@@ -757,9 +866,9 @@ namespace YearGridWidget
             // 3. Static Year Progress Label
             _progY = cardY + cardH + gapCardProg;
             string lblYear = year + " PROGRESS";
-            _g.DrawString(lblYear, _fProgLabel, _bMuted, _contentX, _progY + 5.5f * s, _sfLeft);
-            _yearPctX = _contentX + _g.MeasureString(lblYear, _fProgLabel).Width + 10f * s;
-            _barY = _progY + 32f * s;
+            _g.DrawString(lblYear, _fProgLabel, _bMuted, _contentX, _progY + 5f * s, _sfLeft);
+            _yearPctX = _contentX + _g.MeasureString(lblYear, _fProgLabel).Width + 12f * s;
+            _barY = _progY + 34f * s;
             _barH = 14f * s;
 
             // 4. Static Sub-bar Labels
@@ -776,10 +885,10 @@ namespace YearGridWidget
             _g.DrawString("Every minute fills a square.  Don't spend it on autopilot.", _fQuote, _bDim, _contentX + _cardW / 2f, quoteY, _sfCenter);
 
             // Precompute dirty regions for fast partial screen invalidation
-            float clockW = 360f * s;
+            float clockW = 420f * s;
             DirtyClock = Rectangle.Ceiling(new RectangleF(_contentX + _cardW - clockW, _headerY - 2f * s, clockW + 6f * s, _headerH + 4f * s));
             DirtyYearProg = Rectangle.Ceiling(new RectangleF(_contentX - 4f * s, _progY - 2f * s, _cardW + 8f * s, _barY + _barH + 6f * s - _progY));
-            DirtySubs = Rectangle.Ceiling(new RectangleF(_contentX - 2f * s, _subsY - 2f * s, _cardW + 4f * s, 24f * s + _subBarH + 8f * s));
+            DirtySubs = Rectangle.Ceiling(new RectangleF(_contentX - 2f * s, _subsY - 2f * s, _cardW + 4f * s, 26f * s + _subBarH + 8f * s));
 
             _cachedKey = string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd}|{1}x{2}", now.Date, width, height);
             _lastTodayMinute = -1;
@@ -807,20 +916,14 @@ namespace YearGridWidget
             _g.DrawString(_tzLabel, _fClockTz, _bDim, rightX, _headerY + 27f * s, _sfRight);
 
             float cursorR = rightX - tzW - 8f * s;
-            if (showSeconds)
-            {
-                string secStr = ":" + now.ToString("ss", CultureInfo.InvariantCulture);
-                float secW = _g.MeasureString(secStr, _fClockSec).Width;
-                _g.DrawString(secStr, _fClockSec, _bMuted, cursorR + 3f * s, _headerY + 19f * s, _sfRight);
-                cursorR -= (secW - 6f * s);
-            }
-
-            string hmStr = now.ToString("HH:mm", CultureInfo.InvariantCulture);
-            float hmW = _g.MeasureString(hmStr, _fClock).Width;
-            _g.DrawString(hmStr, _fClock, _bPrimary, cursorR + 4f * s, _headerY + 6f * s, _sfRight);
+            string clockStr = showSeconds
+                ? now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
+                : now.ToString("HH:mm", CultureInfo.InvariantCulture);
+            float clockW = _g.MeasureString(clockStr, _fClock).Width;
+            _g.DrawString(clockStr, _fClock, _bPrimary, cursorR + 4f * s, _headerY + 6f * s, _sfRight);
 
             float dotR = 4.0f * s;
-            float dotX = cursorR - hmW - 10f * s;
+            float dotX = cursorR - clockW - 10f * s;
             float dotY = _headerY + 28f * s;
             bool brightBeat = !showSeconds || (now.Second % 2 == 0);
             _g.FillEllipse(brightBeat ? _bGlow1 : _bGlow1Dim, dotX - dotR * 1.9f, dotY - dotR * 1.9f, dotR * 3.8f, dotR * 3.8f);
@@ -837,14 +940,27 @@ namespace YearGridWidget
 
                 using (var tPath = RoundedRect(_todayRect.X, _todayRect.Y, _todayRect.Width, _todayRect.Height, _cellRadius))
                 {
-                    _g.FillPath(_bEmpty, tPath);
+                    float dayT = (float)Math.Min(1.0, Math.Max(0.0, dayPct / 100.0));
+                    // Full-cell subtle tint brightens smoothly from 00:00 -> 23:59
+                    using (var baseTint = new SolidBrush(BlendColor(_cEmptyFill, _cGreen4, 0.08f + 0.28f * dayT)))
+                        _g.FillPath(baseTint, tPath);
+
+                    // Bottom-to-top fill grows in BOTH height and brightness over the day
                     Region oldClip = _g.Clip;
                     _g.SetClip(tPath);
-                    float fillH = (float)(_todayRect.Height * (dayPct / 100.0));
+                    float fillH = _todayRect.Height * dayT;
                     if (fillH > 0.5f)
-                        _g.FillRectangle(_bGreens[3], _todayRect.X, _todayRect.Y + (_todayRect.Height - fillH), _todayRect.Width, fillH + 1f);
+                    {
+                        using (var progFill = new SolidBrush(BlendColor(_cGreen1, _cGreen4, 0.25f + 0.75f * dayT)))
+                            _g.FillRectangle(progFill, _todayRect.X, _todayRect.Y + (_todayRect.Height - fillH), _todayRect.Width, fillH + 1f);
+                    }
                     _g.Clip = oldClip;
-                    _g.DrawPath(_pTodayBorder, tPath);
+
+                    // Faint full track + crisp clockwise border progress from 12 o'clock
+                    using (var trackBorder = new Pen(Color.FromArgb(65, 240, 246, 252), 1.3f * s))
+                        _g.DrawPath(trackBorder, tPath);
+                    using (var progBorder = new Pen(_cTodayBorder, 2.0f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        DrawRoundedRectProgress(_g, progBorder, _todayRect.X, _todayRect.Y, _todayRect.Width, _todayRect.Height, _cellRadius, dayT);
                 }
                 _lastTodayMinute = now.Minute;
             }
@@ -894,19 +1010,19 @@ namespace YearGridWidget
                 float sx0 = _contentX + i * (_subW + _subGap);
                 if (i == 2)
                 {
-                    _g.FillRectangle(_bBg, sx0 - 2f * s, _subsY - 2f * s, _subW + 4f * s, 22f * s);
+                    _g.FillRectangle(_bBg, sx0 - 2f * s, _subsY - 2f * s, _subW + 4f * s, 24f * s);
                     _g.DrawString(hourLabel, _fSubLabel, _bMuted, sx0, _subsY, _sfLeft);
                 }
                 else
                 {
-                    float valClearX = sx0 + _subW * 0.40f;
-                    _g.FillRectangle(_bBg, valClearX, _subsY - 2f * s, _subW * 0.60f + 4f * s, 22f * s);
+                    float valClearX = sx0 + _subW * 0.34f;
+                    _g.FillRectangle(_bBg, valClearX, _subsY - 2f * s, _subW * 0.66f + 4f * s, 24f * s);
                 }
 
                 string subRight = string.Format(CultureInfo.InvariantCulture, "{0:F1}%  ·  {1}", pcts[i], FormatRemaining(rems[i], showSeconds));
                 _g.DrawString(subRight, _fSubVal, _bPrimary, sx0 + _subW, _subsY, _sfRight);
 
-                float sby = _subsY + 24f * s;
+                float sby = _subsY + 26f * s;
                 _g.FillRectangle(_bBg, sx0 - 2f * s, sby - 2f * s, _subW + 4f * s, _subBarH + 4f * s);
                 using (var sbp = RoundedRect(sx0, sby, _subW, _subBarH, _subBarH / 2f))
                 {
@@ -1025,7 +1141,7 @@ namespace YearGridWidget
             get
             {
                 var cp = base.CreateParams;
-                cp.ExStyle |= (int)(Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT);
+                cp.ExStyle |= (int)(Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT);
                 return cp;
             }
         }
@@ -1095,8 +1211,11 @@ namespace YearGridWidget
                 Native.SetWindowLongPtr(Handle, Native.GWL_STYLE, style);
 
                 long exStyle = Native.GetWindowLongPtr(Handle, Native.GWL_EXSTYLE);
-                exStyle |= (Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT);
+                exStyle |= (Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT);
                 Native.SetWindowLongPtr(Handle, Native.GWL_EXSTYLE, exStyle);
+                // Windows 11 24H2+ Raised Desktop: Progman uses WS_EX_NOREDIRECTIONBITMAP,
+                // so child windows must be WS_EX_LAYERED to receive a DWM surface above WorkerW.
+                Native.SetLayeredWindowAttributes(Handle, 0, 255, Native.LWA_ALPHA);
 
                 Native.SetParent(Handle, host.Parent);
 
@@ -1105,6 +1224,7 @@ namespace YearGridWidget
 
                 IntPtr insertAfter = host.InsertAfter != IntPtr.Zero ? host.InsertAfter : IntPtr.Zero;
                 Native.SetWindowPos(Handle, insertAfter, pt.X, pt.Y, sz.Width, sz.Height, Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW | Native.SWP_FRAMECHANGED);
+                Native.InvalidateRect(Handle, IntPtr.Zero, false);
                 _attached = true;
             }
             else
