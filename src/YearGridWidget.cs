@@ -1206,10 +1206,8 @@ namespace YearGridWidget
             float yearProgH = 56f * s;
             float gapProgSubs = 26f * s;
             float subProgH = 52f * s;
-            float gapSubsQuote = 50f * s;
-            float quoteH = 24f * s;
 
-            float totalBlockH = _headerH + gapHeaderCard + cardH + gapCardProg + yearProgH + gapProgSubs + subProgH + gapSubsQuote + quoteH;
+            float totalBlockH = _headerH + gapHeaderCard + cardH + gapCardProg + yearProgH + gapProgSubs + subProgH;
             float taskbarSafe = 68f * s;
             float blockY = (height - taskbarSafe - totalBlockH) / 2f;
             _contentX = (width - _cardW) / 2f;
@@ -1430,10 +1428,6 @@ namespace YearGridWidget
             _g.DrawString("MONTH (" + monthNameUpper + ")", _fSubLabel, _bMuted, _contentX, _subsY, _sfLeft);
             _g.DrawString("TODAY", _fSubLabel, _bMuted, _contentX + _subW + _subGap, _subsY, _sfLeft);
 
-            // 5. Quote
-            float quoteY = _subsY + subProgH + gapSubsQuote;
-            _g.DrawString("Every minute fills a square.  Don't spend it on autopilot.", _fQuote, _bDim, _contentX + _cardW / 2f, quoteY, _sfCenter);
-
             // Precompute dirty regions for fast partial screen invalidation
             float clockW = 420f * s;
             DirtyClock = Rectangle.Ceiling(new RectangleF(_contentX + _cardW - clockW, _headerY - 2f * s, clockW + 6f * s, _headerH + 4f * s));
@@ -1539,7 +1533,7 @@ namespace YearGridWidget
             _g.FillRectangle(_bBg, _yearPctX - 2f * s, _progY - 2f * s, (_contentX + _cardW - _yearPctX) + 6f * s, 30f * s);
             _g.FillRectangle(_bBg, _contentX - 4f * s, _barY - 4f * s, _cardW + 8f * s, _barH + 8f * s);
 
-            string pctFmt = showSeconds ? yearPct.ToString("F6", CultureInfo.InvariantCulture) + "%" : yearPct.ToString("F4", CultureInfo.InvariantCulture) + "%";
+            string pctFmt = yearPct.ToString("F2", CultureInfo.InvariantCulture) + "%";
             _g.DrawString(pctFmt, _fProgBig, _bAccent, _yearPctX, _progY + 0.5f * s, _sfLeft);
             _g.DrawString(FormatRemaining(yearRem, showSeconds), _fProgRight, _bPrimary, _contentX + _cardW, _progY + 4.5f * s, _sfRight);
 
@@ -1589,7 +1583,7 @@ namespace YearGridWidget
                     _g.FillRectangle(_bBg, valClearX, _subsY - 2f * s, _subW * 0.66f + 4f * s, 24f * s);
                 }
 
-                string subRight = string.Format(CultureInfo.InvariantCulture, "{0:F1}%  ·  {1}", pcts[i], FormatRemaining(rems[i], showSeconds));
+                string subRight = string.Format(CultureInfo.InvariantCulture, "{0:F0}%  ·  {1}", pcts[i], FormatRemaining(rems[i], showSeconds));
                 _g.DrawString(subRight, _fSubVal, _bPrimary, sx0 + _subW, _subsY, _sfRight);
 
                 float sby = _subsY + 26f * s;
