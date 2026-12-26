@@ -42,6 +42,66 @@ To remove auto-start and stop the widget:
 .\Uninstall-AutoStart.ps1
 ```
 
+## Task Scheduler (Manual Setup & Management)
+
+`.\Install-AutoStart.ps1` creates this automatically, or you can set up and manage it manually in Windows Task Scheduler.
+
+### Manual GUI Setup (`taskschd.msc`)
+
+1. Press **`Win + R`**, type `taskschd.msc`, and press Enter.
+2. Click **Create Task…** *(not "Create Basic Task", so you can set battery and restart options)*.
+3. **General** tab:
+   - Name: `YearGridWidget`
+   - Select **Run only when user is logged on** *(required so the desktop window & tray icon are visible)*.
+   - Leave **Run with highest privileges** unchecked.
+4. **Triggers** tab → **New…**:
+   - Begin the task: **At log on** → **Specific user** (your account).
+   - *(Optional)* Add a second trigger: **On workstation unlock** if you want Windows to ensure it's running after every unlock.
+5. **Actions** tab → **New…**:
+   - Action: **Start a program**
+   - Program/script: `D:\Projects\year-grid-wallpaper\YearGridWidget.exe`
+   - Start in *(important)*: `D:\Projects\year-grid-wallpaper`
+6. **Conditions** tab:
+   - Uncheck **Start the task only if the computer is on AC power**.
+   - Uncheck **Stop if the computer switches to battery power**.
+7. **Settings** tab:
+   - Check **Allow task to be run on demand**.
+   - Uncheck **Stop the task if it runs longer than…** *(keeps it running continuously)*.
+   - Check **If the task fails, restart every:** `1 minute`, up to `3` times.
+   - If the task is already running: **Do not start a new instance**.
+8. Click **OK**, then right-click **YearGridWidget** → **Run**.
+
+### Manual PowerShell Commands
+
+```powershell
+# Check status
+Get-ScheduledTask -TaskName "YearGridWidget" | Select-Object TaskName, State
+Get-Process -Name "YearGridWidget" -ErrorAction SilentlyContinue
+
+# Start / stop manually
+Start-ScheduledTask -TaskName "YearGridWidget"
+Stop-ScheduledTask -TaskName "YearGridWidget"
+
+# Temporarily disable / re-enable auto-start
+Disable-ScheduledTask -TaskName "YearGridWidget"
+Enable-ScheduledTask -TaskName "YearGridWidget"
+
+# Remove the task completely
+Unregister-ScheduledTask -TaskName "YearGridWidget" -Confirm:$false
+
+# Rebuild safely (stop first so YearGridWidget.exe isn't locked)
+Stop-ScheduledTask -TaskName "YearGridWidget"
+Get-Process -Name "YearGridWidget" -ErrorAction SilentlyContinue | Stop-Process -Force
+.\build.ps1
+Start-ScheduledTask -TaskName "YearGridWidget"
+```
+
+### Troubleshooting
+
+- **Widget not visible behind icons:** right-click the green tray icon → **Re-attach Behind Icons**, or stop and start the task.
+- **Cannot overwrite `YearGridWidget.exe` during rebuild:** stop the task and process first (see rebuild snippet above).
+- **Avoid duplicate auto-start:** if using Task Scheduler, don't also leave a shortcut in `shell:startup` (`YearGridWidget.lnk` or legacy `YearGridWallpaper.lnk`).
+
 ## Tray Menu
 
 Right-click the green grid icon in the Windows system tray to:

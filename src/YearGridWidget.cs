@@ -844,9 +844,9 @@ namespace YearGridWidget
 
         // Cached resolution-scaled fonts
         private float _fontScale = -1f;
-        private Font _fYearTitle, _fHeaderSub, _fClock, _fClockSec, _fClockTz;
+        private Font _fYearTitle, _fHeaderSub, _fClock, _fClockTz;
         private Font _fAxisLabel, _fLegend, _fProgLabel, _fProgBig, _fProgRight;
-        private Font _fSubLabel, _fSubVal, _fQuote;
+        private Font _fSubLabel, _fSubVal;
 
         // Cached daily base canvas (Format24bppRgb: no alpha overhead)
         private string _cachedKey = "";
@@ -856,10 +856,15 @@ namespace YearGridWidget
         private int _todayPatchX, _todayPatchY;
         private int _lastTodayMinute = -1;
         private int _lastActivityVersion = -1;
+        private string _lastYearPctStr = "";
+        private int _lastYearFillPx = -1;
+        private string _lastHourLabel = "";
+        private readonly string[] _lastSubRight = { "", "", "" };
+        private readonly int[] _lastSubFillPx = { -1, -1, -1 };
         private ActivityStore _activity;
 
         // Layout metrics for dirty-rect invalidation
-        private float _s, _contentX, _cardW, _headerY, _headerH, _cellRadius;
+        private float _s, _contentX, _cardW, _headerY, _headerH, _cellRadius, _clockRightR;
         private float _progY, _yearPctX, _barY, _barH;
         private float _subsY, _subW, _subGap, _subBarH;
         private RectangleF _todayRect;
@@ -867,9 +872,17 @@ namespace YearGridWidget
         private int _width, _height;
 
         public Rectangle DirtyClock { get; private set; }
-        public Rectangle DirtyYearProg { get; private set; }
-        public Rectangle DirtySubs { get; private set; }
+        public Rectangle DirtyYearPct { get; private set; }
+        public Rectangle DirtyYearRem { get; private set; }
+        public Rectangle DirtyYearBar { get; private set; }
+        public Rectangle[] DirtySubVals { get; private set; }
+        public Rectangle[] DirtySubBars { get; private set; }
         public Rectangle DirtyToday { get; private set; }
+        public bool YearPctChanged { get; private set; }
+        public bool YearBarChanged { get; private set; }
+        public bool TodayChanged { get; private set; }
+        public bool[] SubValChanged { get; private set; }
+        public bool[] SubBarChanged { get; private set; }
         public Bitmap Canvas { get { return _canvas; } }
 
         public YearGridRenderer()
@@ -912,6 +925,11 @@ namespace YearGridWidget
             _pEmptyBorder = new Pen(_cEmptyBorder, 1.0f);
             _pPassedBorder = new Pen(_cCellStroke, 0.8f);
             _pTodayBorder = new Pen(_cTodayBorder, 1.75f);
+
+            DirtySubVals = new Rectangle[3];
+            DirtySubBars = new Rectangle[3];
+            SubValChanged = new bool[3];
+            SubBarChanged = new bool[3];
 
             _sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Near };
             _sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Near };
@@ -1078,7 +1096,6 @@ namespace YearGridWidget
             _fYearTitle = new Font(_sansName, 38f * s, FontStyle.Bold, GraphicsUnit.Pixel);
             _fHeaderSub = new Font(_monoName, 16f * s, FontStyle.Regular, GraphicsUnit.Pixel);
             _fClock = new Font(_monoName, 38f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fClockSec = new Font(_monoName, 23f * s, FontStyle.Regular, GraphicsUnit.Pixel);
             _fClockTz = new Font(_monoName, 15f * s, FontStyle.Regular, GraphicsUnit.Pixel);
             _fAxisLabel = new Font(_sansName, 15f * s, FontStyle.Regular, GraphicsUnit.Pixel);
             _fLegend = new Font(_monoName, 14.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -1087,7 +1104,6 @@ namespace YearGridWidget
             _fProgRight = new Font(_monoName, 16f * s, FontStyle.Regular, GraphicsUnit.Pixel);
             _fSubLabel = new Font(_monoName, 14f * s, FontStyle.Bold, GraphicsUnit.Pixel);
             _fSubVal = new Font(_monoName, 14.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fQuote = new Font(_monoName, 15.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
 
             _pCardBorder.Width = 1.2f * s;
             _pTrackBorder.Width = 1.0f * s;
@@ -1099,7 +1115,7 @@ namespace YearGridWidget
 
         private void DisposeFonts()
         {
-            Font[] list = { _fYearTitle, _fHeaderSub, _fClock, _fClockSec, _fClockTz, _fAxisLabel, _fLegend, _fProgLabel, _fProgBig, _fProgRight, _fSubLabel, _fSubVal, _fQuote };
+            Font[] list = { _fYearTitle, _fHeaderSub, _fClock, _fClockTz, _fAxisLabel, _fLegend, _fProgLabel, _fProgBig, _fProgRight, _fSubLabel, _fSubVal };
             foreach (var f in list) if (f != null) f.Dispose();
             _fYearTitle = null;
         }
@@ -1111,6 +1127,10 @@ namespace YearGridWidget
             if (_canvas != null) { _canvas.Dispose(); _canvas = null; }
             _cachedKey = "";
             _lastTodayMinute = -1;
+            _lastYearPctStr = "";
+            _lastYearFillPx = -1;
+            _lastHourLabel = "";
+            for (int i = 0; i < 3; i++) { _lastSubRight[i] = ""; _lastSubFillPx[i] = -1; }
         }
 
         public void SetActivityStore(ActivityStore store)
@@ -1364,10 +1384,9 @@ namespace YearGridWidget
             using (var swToday = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
             {
                 _g.FillPath(_bEmpty, swToday);
-                Region oldClip = _g.Clip;
                 _g.SetClip(swToday);
                 _g.FillRectangle(_bGreens[3], cursorX, legendY + 3f * s + lCell * 0.35f, lCell, lCell);
-                _g.Clip = oldClip;
+                _g.ResetClip();
                 using (var tp = new Pen(_cTodayBorder, 1.4f * s)) _g.DrawPath(tp, swToday);
             }
 
@@ -1428,11 +1447,26 @@ namespace YearGridWidget
             _g.DrawString("MONTH (" + monthNameUpper + ")", _fSubLabel, _bMuted, _contentX, _subsY, _sfLeft);
             _g.DrawString("TODAY", _fSubLabel, _bMuted, _contentX + _subW + _subGap, _subsY, _sfLeft);
 
-            // Precompute dirty regions for fast partial screen invalidation
-            float clockW = 420f * s;
-            DirtyClock = Rectangle.Ceiling(new RectangleF(_contentX + _cardW - clockW, _headerY - 2f * s, clockW + 6f * s, _headerH + 4f * s));
-            DirtyYearProg = Rectangle.Ceiling(new RectangleF(_contentX - 4f * s, _progY - 2f * s, _cardW + 8f * s, _barY + _barH + 6f * s - _progY));
-            DirtySubs = Rectangle.Ceiling(new RectangleF(_contentX - 2f * s, _subsY - 2f * s, _cardW + 4f * s, 26f * s + _subBarH + 8f * s));
+            // Static timezone label (drawn once instead of every second)
+            float rightX = _contentX + _cardW;
+            float tzW = _g.MeasureString(_tzLabel, _fClockTz).Width;
+            _g.DrawString(_tzLabel, _fClockTz, _bDim, rightX, _headerY + 27f * s, _sfRight);
+            _clockRightR = rightX - tzW - 8f * s;
+
+            // Precompute tight non-overlapping dirty regions (avoids full-grid WM_PAINT merges)
+            float clockW = 290f * s;
+            DirtyClock = Rectangle.Ceiling(new RectangleF(_clockRightR - clockW, _headerY + 2f * s, clockW + 6f * s, 50f * s));
+            DirtyYearPct = Rectangle.Ceiling(new RectangleF(_yearPctX - 2f * s, _progY - 2f * s, 160f * s, 30f * s));
+            DirtyYearRem = Rectangle.Ceiling(new RectangleF(_contentX + _cardW - 260f * s, _progY - 2f * s, 264f * s, 30f * s));
+            DirtyYearBar = Rectangle.Ceiling(new RectangleF(_contentX - 4f * s, _barY - 4f * s, _cardW + 8f * s, _barH + 8f * s));
+            for (int i = 0; i < 3; i++)
+            {
+                float sx0 = _contentX + i * (_subW + _subGap);
+                float clearX = i == 2 ? sx0 - 2f * s : sx0 + _subW * 0.34f;
+                float clearW = i == 2 ? _subW + 4f * s : _subW * 0.66f + 4f * s;
+                DirtySubVals[i] = Rectangle.Ceiling(new RectangleF(clearX, _subsY - 2f * s, clearW, 24f * s));
+                DirtySubBars[i] = Rectangle.Ceiling(new RectangleF(sx0 - 2f * s, _subsY + 24f * s, _subW + 4f * s, _subBarH + 4f * s));
+            }
 
             _cachedKey = string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd}|{1}x{2}", now.Date, width, height);
             _lastTodayMinute = -1;
@@ -1452,28 +1486,27 @@ namespace YearGridWidget
             double hourPct = (now - hourStart).TotalSeconds / 3600.0 * 100.0;
             TimeSpan hourRem = hourEnd - now;
 
-            // 1. Live Clock (HH:mm + optional :ss + TZ + breathing green dot)
+            YearPctChanged = false;
+            YearBarChanged = false;
+            TodayChanged = false;
+
+            // 1. Live Clock (HH:mm:ss + breathing green dot — IST stays cached on base layer)
             _g.FillRectangle(_bBg, DirtyClock);
 
-            float rightX = _contentX + _cardW;
-            float tzW = _g.MeasureString(_tzLabel, _fClockTz).Width;
-            _g.DrawString(_tzLabel, _fClockTz, _bDim, rightX, _headerY + 27f * s, _sfRight);
-
-            float cursorR = rightX - tzW - 8f * s;
             string clockStr = showSeconds
                 ? now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
                 : now.ToString("HH:mm", CultureInfo.InvariantCulture);
             float clockW = _g.MeasureString(clockStr, _fClock).Width;
-            _g.DrawString(clockStr, _fClock, _bPrimary, cursorR + 4f * s, _headerY + 6f * s, _sfRight);
+            _g.DrawString(clockStr, _fClock, _bPrimary, _clockRightR + 4f * s, _headerY + 6f * s, _sfRight);
 
             float dotR = 4.0f * s;
-            float dotX = cursorR - clockW - 10f * s;
+            float dotX = _clockRightR - clockW - 10f * s;
             float dotY = _headerY + 28f * s;
             bool brightBeat = !showSeconds || (now.Second % 2 == 0);
             _g.FillEllipse(brightBeat ? _bGlow1 : _bGlow1Dim, dotX - dotR * 1.9f, dotY - dotR * 1.9f, dotR * 3.8f, dotR * 3.8f);
             _g.FillEllipse(brightBeat ? _bAccent : _bGreens[2], dotX - dotR, dotY - dotR, dotR * 2f, dotR * 2f);
 
-            // 2. Today Cell (redraw only once per minute or on rebuild — saves work on 1s ticks)
+            // 2. Today Cell (redraw only once per minute or on rebuild)
             if (forceAll || now.Minute != _lastTodayMinute)
             {
                 _g.DrawImageUnscaled(_todayPatch, _todayPatchX, _todayPatchY);
@@ -1505,11 +1538,9 @@ namespace YearGridWidget
                     }
                     else
                     {
-                        // Unrated: whole-cell subtle tint + bottom-to-top fill brightening over the day
                         using (var baseTint = new SolidBrush(BlendColor(_cEmptyFill, _cGreen4, 0.08f + 0.28f * dayT)))
                             _g.FillPath(baseTint, tPath);
 
-                        Region oldClip = _g.Clip;
                         _g.SetClip(tPath);
                         float fillH = _todayRect.Height * dayT;
                         if (fillH > 0.5f)
@@ -1517,90 +1548,112 @@ namespace YearGridWidget
                             using (var progFill = new SolidBrush(BlendColor(_cGreen1, _cGreen4, 0.25f + 0.75f * dayT)))
                                 _g.FillRectangle(progFill, _todayRect.X, _todayRect.Y + (_todayRect.Height - fillH), _todayRect.Width, fillH + 1f);
                         }
-                        _g.Clip = oldClip;
+                        _g.ResetClip();
                     }
 
-                    // Faint full track + crisp clockwise border progress from 12 o'clock
                     using (var trackBorder = new Pen(Color.FromArgb(65, 240, 246, 252), 1.3f * s))
                         _g.DrawPath(trackBorder, tPath);
                     using (var progBorder = new Pen(_cTodayBorder, 2.0f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                         DrawRoundedRectProgress(_g, progBorder, _todayRect.X, _todayRect.Y, _todayRect.Width, _todayRect.Height, _cellRadius, dayT);
                 }
                 _lastTodayMinute = now.Minute;
+                TodayChanged = true;
             }
 
-            // 3. Year Progress Text + Bar
-            _g.FillRectangle(_bBg, _yearPctX - 2f * s, _progY - 2f * s, (_contentX + _cardW - _yearPctX) + 6f * s, 30f * s);
-            _g.FillRectangle(_bBg, _contentX - 4f * s, _barY - 4f * s, _cardW + 8f * s, _barH + 8f * s);
-
+            // 3. Year Progress Text + Bar (gradient bar only repaints when pixel width changes)
             string pctFmt = yearPct.ToString("F2", CultureInfo.InvariantCulture) + "%";
-            _g.DrawString(pctFmt, _fProgBig, _bAccent, _yearPctX, _progY + 0.5f * s, _sfLeft);
+            if (forceAll || pctFmt != _lastYearPctStr)
+            {
+                _g.FillRectangle(_bBg, DirtyYearPct);
+                _g.DrawString(pctFmt, _fProgBig, _bAccent, _yearPctX, _progY + 0.5f * s, _sfLeft);
+                _lastYearPctStr = pctFmt;
+                YearPctChanged = true;
+            }
+
+            _g.FillRectangle(_bBg, DirtyYearRem);
             _g.DrawString(FormatRemaining(yearRem, showSeconds), _fProgRight, _bPrimary, _contentX + _cardW, _progY + 4.5f * s, _sfRight);
 
-            using (var barPath = RoundedRect(_contentX, _barY, _cardW, _barH, _barH / 2f))
+            float fillW = (float)(_cardW * (yearPct / 100.0));
+            int fillPx = (int)Math.Round(fillW);
+            if (forceAll || fillPx != _lastYearFillPx)
             {
-                _g.FillPath(_bTrack, barPath);
-                float fillW = (float)(_cardW * (yearPct / 100.0));
-                if (fillW > 0.2f)
+                _g.FillRectangle(_bBg, DirtyYearBar);
+                using (var barPath = RoundedRect(_contentX, _barY, _cardW, _barH, _barH / 2f))
                 {
-                    Region oldClip = _g.Clip;
-                    _g.SetClip(barPath);
-                    float drawW = Math.Max(3f * s, fillW);
-                    var gradRect = new RectangleF(_contentX, _barY, drawW, _barH);
-                    using (var lgb = new LinearGradientBrush(gradRect, _cGreen1, _cGreen4, LinearGradientMode.Horizontal))
+                    _g.FillPath(_bTrack, barPath);
+                    if (fillW > 0.2f)
                     {
-                        var cb = new ColorBlend
+                        _g.SetClip(barPath);
+                        float drawW = Math.Max(3f * s, fillW);
+                        var gradRect = new RectangleF(_contentX, _barY, drawW, _barH);
+                        using (var lgb = new LinearGradientBrush(gradRect, _cGreen1, _cGreen4, LinearGradientMode.Horizontal))
                         {
-                            Colors = new[] { _cGreen1, _cGreen2, _cGreen3, _cGreen4 },
-                            Positions = new[] { 0f, 0.35f, 0.72f, 1f }
-                        };
-                        lgb.InterpolationColors = cb;
-                        _g.FillRectangle(lgb, _contentX, _barY, drawW, _barH);
-                    }
-                    _g.Clip = oldClip;
+                            var cb = new ColorBlend
+                            {
+                                Colors = new[] { _cGreen1, _cGreen2, _cGreen3, _cGreen4 },
+                                Positions = new[] { 0f, 0.35f, 0.72f, 1f }
+                            };
+                            lgb.InterpolationColors = cb;
+                            _g.FillRectangle(lgb, _contentX, _barY, drawW, _barH);
+                        }
+                        _g.ResetClip();
 
-                    float needleX = Math.Min(_contentX + _cardW - 3f * s, Math.Max(_contentX + 1f * s, _contentX + fillW - 1.5f * s));
-                    _g.FillRectangle(_bPrimary, needleX, _barY - 2f * s, 2.5f * s, _barH + 4f * s);
+                        float needleX = Math.Min(_contentX + _cardW - 3f * s, Math.Max(_contentX + 1f * s, _contentX + fillW - 1.5f * s));
+                        _g.FillRectangle(_bPrimary, needleX, _barY - 2f * s, 2.5f * s, _barH + 4f * s);
+                    }
+                    _g.DrawPath(_pTrackBorder, barPath);
                 }
-                _g.DrawPath(_pTrackBorder, barPath);
+                _lastYearFillPx = fillPx;
+                YearBarChanged = true;
             }
 
-            // 4. Three Sub-bars (Month / Today / Hour)
+            // 4. Three Sub-bars (Month / Today / Hour — bars only repaint when pixel width changes)
             double[] pcts = { monthPct, dayPct, hourPct };
             TimeSpan[] rems = { monthRem, dayRem, hourRem };
             string hourLabel = "HOUR (" + now.ToString("HH", CultureInfo.InvariantCulture) + "h)";
+            bool hourChanged = forceAll || hourLabel != _lastHourLabel;
+            if (hourChanged) _lastHourLabel = hourLabel;
+
             for (int i = 0; i < 3; i++)
             {
                 float sx0 = _contentX + i * (_subW + _subGap);
-                if (i == 2)
-                {
-                    _g.FillRectangle(_bBg, sx0 - 2f * s, _subsY - 2f * s, _subW + 4f * s, 24f * s);
-                    _g.DrawString(hourLabel, _fSubLabel, _bMuted, sx0, _subsY, _sfLeft);
-                }
-                else
-                {
-                    float valClearX = sx0 + _subW * 0.34f;
-                    _g.FillRectangle(_bBg, valClearX, _subsY - 2f * s, _subW * 0.66f + 4f * s, 24f * s);
-                }
-
                 string subRight = string.Format(CultureInfo.InvariantCulture, "{0:F0}%  ·  {1}", pcts[i], FormatRemaining(rems[i], showSeconds));
-                _g.DrawString(subRight, _fSubVal, _bPrimary, sx0 + _subW, _subsY, _sfRight);
+                bool valChanged = forceAll || (i == 2 && hourChanged) || subRight != _lastSubRight[i];
+                SubValChanged[i] = valChanged;
 
-                float sby = _subsY + 26f * s;
-                _g.FillRectangle(_bBg, sx0 - 2f * s, sby - 2f * s, _subW + 4f * s, _subBarH + 4f * s);
-                using (var sbp = RoundedRect(sx0, sby, _subW, _subBarH, _subBarH / 2f))
+                if (valChanged)
                 {
-                    _g.FillPath(_bTrack, sbp);
-                    float sfw = (float)(_subW * (Math.Min(100.0, Math.Max(0.0, pcts[i])) / 100.0));
-                    if (sfw > 1f)
+                    _g.FillRectangle(_bBg, DirtySubVals[i]);
+                    if (i == 2)
                     {
-                        Region oldClip = _g.Clip;
-                        _g.SetClip(sbp);
-                        _g.FillRectangle(_bGreens[2], sx0, sby, sfw, _subBarH);
-                        if (sfw > 12f * s) _g.FillRectangle(_bGreens[3], sx0 + sfw - 8f * s, sby, 8f * s, _subBarH);
-                        _g.Clip = oldClip;
+                        _g.DrawString(hourLabel, _fSubLabel, _bMuted, sx0, _subsY, _sfLeft);
                     }
-                    _g.DrawPath(_pTrackBorder, sbp);
+                    _g.DrawString(subRight, _fSubVal, _bPrimary, sx0 + _subW, _subsY, _sfRight);
+                    _lastSubRight[i] = subRight;
+                }
+
+                float sfw = (float)(_subW * (Math.Min(100.0, Math.Max(0.0, pcts[i])) / 100.0));
+                int subFillPx = (int)Math.Round(sfw);
+                bool barChanged = forceAll || subFillPx != _lastSubFillPx[i];
+                SubBarChanged[i] = barChanged;
+
+                if (barChanged)
+                {
+                    float sby = _subsY + 26f * s;
+                    _g.FillRectangle(_bBg, DirtySubBars[i]);
+                    using (var sbp = RoundedRect(sx0, sby, _subW, _subBarH, _subBarH / 2f))
+                    {
+                        _g.FillPath(_bTrack, sbp);
+                        if (sfw > 1f)
+                        {
+                            _g.SetClip(sbp);
+                            _g.FillRectangle(_bGreens[2], sx0, sby, sfw, _subBarH);
+                            if (sfw > 12f * s) _g.FillRectangle(_bGreens[3], sx0 + sfw - 8f * s, sby, 8f * s, _subBarH);
+                            _g.ResetClip();
+                        }
+                        _g.DrawPath(_pTrackBorder, sbp);
+                    }
+                    _lastSubFillPx[i] = subFillPx;
                 }
             }
         }
@@ -1653,6 +1706,7 @@ namespace YearGridWidget
         private int _lastMinute = -1;
         private bool? _iconRatedState = null;
         private string _lastNudgeDate = "";
+        private Size _screenSize = Size.Empty;
         private Icon _trayIcon;
 
         public DesktopWidgetForm(bool allowAttach)
@@ -1799,15 +1853,15 @@ namespace YearGridWidget
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            _screenSize = Native.GetPhysicalPrimarySize();
             if (_allowAttach)
             {
                 AttachToDesktop();
             }
             else
             {
-                Size sz = Native.GetPhysicalPrimarySize();
-                Bounds = new Rectangle(0, 0, sz.Width, sz.Height);
-                Native.SetWindowPos(Handle, Native.HWND_BOTTOM, 0, 0, sz.Width, sz.Height, Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+                Bounds = new Rectangle(0, 0, _screenSize.Width, _screenSize.Height);
+                Native.SetWindowPos(Handle, Native.HWND_BOTTOM, 0, 0, _screenSize.Width, _screenSize.Height, Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
             }
             RenderAndInvalidate(true);
             ScheduleNextTick();
@@ -1844,6 +1898,10 @@ namespace YearGridWidget
             }
             Rectangle clip = e.ClipRectangle;
             if (clip.Width <= 0 || clip.Height <= 0) return;
+            // Fast 1:1 integer pixel blit (no alpha blending or resampling)
+            e.Graphics.CompositingMode = CompositingMode.SourceCopy;
+            e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.None;
             e.Graphics.DrawImage(bmp, clip, clip, GraphicsUnit.Pixel);
         }
 
@@ -1903,6 +1961,12 @@ namespace YearGridWidget
             ScheduleNextTick();
         }
 
+        private void FlushRect(Rectangle r)
+        {
+            Invalidate(r);
+            Update();
+        }
+
         private void RenderAndInvalidate(bool full)
         {
             DateTime now = DateTime.Now;
@@ -1912,9 +1976,9 @@ namespace YearGridWidget
                 MaybeShowEveningNudge(now);
             }
 
-            Size sz = Native.GetPhysicalPrimarySize();
+            if (_screenSize.IsEmpty) _screenSize = Native.GetPhysicalPrimarySize();
             bool showSeconds = ShouldUseSeconds();
-            bool rebuilt = _renderer.Update(now, sz.Width, sz.Height, showSeconds);
+            bool rebuilt = _renderer.Update(now, _screenSize.Width, _screenSize.Height, showSeconds);
 
             if (full || rebuilt)
             {
@@ -1924,12 +1988,20 @@ namespace YearGridWidget
             }
             else
             {
-                Invalidate(_renderer.DirtyClock);
-                Invalidate(_renderer.DirtyYearProg);
-                Invalidate(_renderer.DirtySubs);
-                if (now.Minute != _lastMinute)
+                // Flush each tiny dirty rect separately so Windows doesn't merge them
+                // into one giant bounding rectangle spanning the entire 365-cell grid.
+                FlushRect(_renderer.DirtyClock);
+                if (_renderer.YearPctChanged) FlushRect(_renderer.DirtyYearPct);
+                FlushRect(_renderer.DirtyYearRem);
+                if (_renderer.YearBarChanged) FlushRect(_renderer.DirtyYearBar);
+                for (int i = 0; i < 3; i++)
                 {
-                    Invalidate(_renderer.DirtyToday);
+                    if (_renderer.SubValChanged[i]) FlushRect(_renderer.DirtySubVals[i]);
+                    if (_renderer.SubBarChanged[i]) FlushRect(_renderer.DirtySubBars[i]);
+                }
+                if (_renderer.TodayChanged)
+                {
+                    FlushRect(_renderer.DirtyToday);
                     UpdateTrayBadgeAndTooltip();
                 }
             }
@@ -2411,6 +2483,7 @@ namespace YearGridWidget
 
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
         {
+            _screenSize = Native.GetPhysicalPrimarySize();
             if (_allowAttach) AttachToDesktop();
             RenderAndInvalidate(true);
         }
