@@ -10,8 +10,9 @@ A lightweight Windows desktop widget that displays a GitHub-style activity grid 
   - Cached daily base canvas (`Format24bppRgb`), dirty-rect partial repaints only.
   - Windows 11 Efficiency Mode (**EcoQoS**) + `Idle` priority.
   - Stops its timer on lock/suspend, skips painting during fullscreen apps/games, and drops to `1m` updates on Battery Saver or `<20%` battery.
-- **Smooth progress visuals:**
-  - Continuous recency opacity ramp (`18% → 100%`) across unlogged past days.
+- **Honest activity visuals:**
+  - Unlogged past days show as faint dull dark cells (`#12171e`) so **only logged days light up**.
+  - Future days show clean subtle outlines (`#161b22` / `#2a313c`).
   - Live Today square with whole-cell tint, bottom-to-top fill, and clockwise rounded-rect border ring.
   - Bold `HH:mm:ss` clock, 6-decimal year progress bar, and live Month / Today / Hour countdowns.
 - **Manual daily activity ratings (tray menu):**

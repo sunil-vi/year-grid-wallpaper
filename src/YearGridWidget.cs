@@ -801,7 +801,7 @@ namespace YearGridWidget
         private readonly Color _cTrackBg = ColorTranslator.FromHtml("#161b22");
         private readonly Color _cTrackBorder = ColorTranslator.FromHtml("#262c36");
         private readonly Color _cEmptyFill = ColorTranslator.FromHtml("#161b22");
-        private readonly Color _cEmptyBorder = ColorTranslator.FromHtml("#21262d");
+        private readonly Color _cEmptyBorder = ColorTranslator.FromHtml("#2a313c");
         private readonly Color _cGreen1 = ColorTranslator.FromHtml("#0e4429");
         private readonly Color _cGreen2 = ColorTranslator.FromHtml("#006d32");
         private readonly Color _cGreen3 = ColorTranslator.FromHtml("#26a641");
@@ -1301,13 +1301,9 @@ namespace YearGridWidget
                         }
                         else
                         {
-                            int daysAgo = (todayDate - date).Days;
-                            float ratio = 1f - (float)daysAgo / Math.Max(1f, dayOfYear - 1);
-                            float opacity = 0.18f + 0.82f * ratio;
-                            Color fillCol = BlendColor(_cBg, _cGreen4, opacity);
-                            int borderAlpha = (int)Math.Round(8f + 16f * ratio);
-                            using (var b = new SolidBrush(fillCol))
-                            using (var p = new Pen(Color.FromArgb(borderAlpha, 255, 255, 255), 0.8f * s))
+                            // Unlogged past day: faint dull dark so only logged days light up
+                            using (var b = new SolidBrush(ColorTranslator.FromHtml("#12171e")))
+                            using (var p = new Pen(ColorTranslator.FromHtml("#1c222b"), 0.8f * s))
                             {
                                 _g.FillPath(b, cellPath);
                                 _g.DrawPath(p, cellPath);
@@ -1378,55 +1374,34 @@ namespace YearGridWidget
             }
 
             cursorX -= 22f * s;
-            if (hasActivity)
+            int[] levels = { ActivityStore.LevelMissed, ActivityStore.LevelLow, ActivityStore.LevelGood, ActivityStore.LevelDeep, ActivityStore.LevelPeak };
+            for (int i = levels.Length - 1; i >= 0; i--)
             {
-                int[] levels = { ActivityStore.LevelMissed, ActivityStore.LevelLow, ActivityStore.LevelGood, ActivityStore.LevelDeep, ActivityStore.LevelPeak };
-                for (int i = levels.Length - 1; i >= 0; i--)
+                cursorX -= lCell;
+                Color lc = ColorForLevel(levels[i]);
+                Color lb = levels[i] == ActivityStore.LevelMissed ? _cMissedBorder : _pPassedBorder.Color;
+                using (var sp = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
+                using (var sb = new SolidBrush(lc))
+                using (var lp = new Pen(lb, 0.9f * s))
                 {
-                    cursorX -= lCell;
-                    Color lc = ColorForLevel(levels[i]);
-                    Color lb = levels[i] == ActivityStore.LevelMissed ? _cMissedBorder : _pPassedBorder.Color;
-                    using (var sp = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
-                    using (var sb = new SolidBrush(lc))
-                    using (var lp = new Pen(lb, 0.9f * s))
-                    {
-                        _g.FillPath(sb, sp);
-                        _g.DrawPath(lp, sp);
-                    }
-                    if (i > 0) cursorX -= lGap;
+                    _g.FillPath(sb, sp);
+                    _g.DrawPath(lp, sp);
                 }
-                cursorX -= (_g.MeasureString("0–4", _fLegend).Width + 6f * s);
-                _g.DrawString("0–4", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
-
-                cursorX -= (18f * s + lCell);
-                using (var spRest = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
-                using (var rb = new SolidBrush(_cRestFill))
-                using (var rp = new Pen(_cRestBorder, 0.9f * s))
-                {
-                    _g.FillPath(rb, spRest);
-                    _g.DrawPath(rp, spRest);
-                }
-                cursorX -= (_g.MeasureString("Rest", _fLegend).Width + 6f * s);
-                _g.DrawString("Rest", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
+                if (i > 0) cursorX -= lGap;
             }
-            else
+            cursorX -= (_g.MeasureString("0–4", _fLegend).Width + 6f * s);
+            _g.DrawString("0–4", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
+
+            cursorX -= (18f * s + lCell);
+            using (var spRest = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
+            using (var rb = new SolidBrush(_cRestFill))
+            using (var rp = new Pen(_cRestBorder, 0.9f * s))
             {
-                float[] rampStops = { 0.18f, 0.38f, 0.59f, 0.80f, 1.00f };
-                for (int i = rampStops.Length - 1; i >= 0; i--)
-                {
-                    cursorX -= lCell;
-                    using (var sp = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
-                    using (var sb = new SolidBrush(BlendColor(_cBg, _cGreen4, rampStops[i])))
-                    {
-                        _g.FillPath(sb, sp);
-                        _g.DrawPath(_pPassedBorder, sp);
-                    }
-                    if (i > 0) cursorX -= lGap;
-                }
-
-                cursorX -= (_g.MeasureString("Past", _fLegend).Width + 6f * s);
-                _g.DrawString("Past", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
+                _g.FillPath(rb, spRest);
+                _g.DrawPath(rp, spRest);
             }
+            cursorX -= (_g.MeasureString("Rest", _fLegend).Width + 6f * s);
+            _g.DrawString("Rest", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
 
             cursorX -= (18f * s + lCell);
             using (var spEmpty = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
