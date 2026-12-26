@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -7,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -310,6 +312,483 @@ namespace YearGridWidget
         Paused
     }
 
+    sealed class ActivityStore
+    {
+        public const int LevelRest = -1;
+        public const int LevelMissed = 0;
+        public const int LevelLow = 1;
+        public const int LevelGood = 2;
+        public const int LevelDeep = 3;
+        public const int LevelPeak = 4;
+
+        private readonly string _path;
+        private readonly string _prefsPath;
+        private readonly Dictionary<string, int> _ratings = new Dictionary<string, int>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _notes = new Dictionary<string, string>(StringComparer.Ordinal);
+        private DateTime _lastWriteUtc = DateTime.MinValue;
+
+        public bool NudgeEnabled { get; set; }
+        public bool AutoBackupEnabled { get; set; }
+        public string BackupFolder { get; set; }
+        public string GitBackupDir { get; set; }
+        public string LastBackupUtc { get; set; }
+        public string LastBackupStatus { get; set; }
+        public int Version { get; private set; }
+        public int Count { get { return _ratings.Count; } }
+
+        public ActivityStore(string path, string prefsPath)
+        {
+            _path = path;
+            _prefsPath = prefsPath;
+            NudgeEnabled = true;
+            AutoBackupEnabled = true;
+            BackupFolder = "";
+            GitBackupDir = "";
+            LastBackupUtc = "";
+            LastBackupStatus = "Never";
+            LoadPrefs();
+            Load();
+        }
+
+        public string FilePath { get { return _path; } }
+
+        public static string DateKey(DateTime dt)
+        {
+            return dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
+
+        public static string LevelLabel(int level)
+        {
+            switch (level)
+            {
+                case LevelRest: return "Rest / Off";
+                case LevelMissed: return "0 · Missed";
+                case LevelLow: return "1 · Low";
+                case LevelGood: return "2 · Good";
+                case LevelDeep: return "3 · Deep";
+                case LevelPeak: return "4 · Peak";
+                default: return "Unrated";
+            }
+        }
+
+        public static string LevelShort(int level)
+        {
+            switch (level)
+            {
+                case LevelRest: return "Rest";
+                case LevelMissed: return "0";
+                case LevelLow: return "1";
+                case LevelGood: return "2";
+                case LevelDeep: return "3";
+                case LevelPeak: return "4";
+                default: return "—";
+            }
+        }
+
+        public bool TryGetLevel(DateTime date, out int level)
+        {
+            return _ratings.TryGetValue(DateKey(date), out level);
+        }
+
+        public bool HasToday(DateTime now)
+        {
+            return _ratings.ContainsKey(DateKey(now));
+        }
+
+        public void SetLevel(DateTime date, int? level)
+        {
+            string key = DateKey(date);
+            if (level.HasValue)
+            {
+                _ratings[key] = Math.Max(LevelRest, Math.Min(LevelPeak, level.Value));
+            }
+            else
+            {
+                _ratings.Remove(key);
+                _notes.Remove(key);
+            }
+            Version++;
+            Save();
+        }
+
+        public void SetNudge(bool enabled)
+        {
+            NudgeEnabled = enabled;
+            SavePrefs();
+        }
+
+        public void SavePrefs()
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine("nudge=" + (NudgeEnabled ? "1" : "0"));
+                sb.AppendLine("autoBackup=" + (AutoBackupEnabled ? "1" : "0"));
+                sb.AppendLine("backupFolder=" + (BackupFolder ?? ""));
+                sb.AppendLine("gitBackupDir=" + (GitBackupDir ?? ""));
+                sb.AppendLine("lastBackupUtc=" + (LastBackupUtc ?? ""));
+                sb.AppendLine("lastBackupStatus=" + (LastBackupStatus ?? "Never").Replace("\r", " ").Replace("\n", " "));
+                string tmp = _prefsPath + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                if (File.Exists(_prefsPath)) File.Delete(_prefsPath);
+                File.Move(tmp, _prefsPath);
+            }
+            catch { }
+        }
+
+        public void ReloadNow()
+        {
+            Load();
+        }
+
+        public void EnsureFileExists()
+        {
+            if (!File.Exists(_path)) Save();
+        }
+
+        public static bool ValidateJsonFile(string path, out int entryCount, out string error)
+        {
+            entryCount = 0;
+            error = null;
+            try
+            {
+                if (!File.Exists(path)) { error = "File not found."; return false; }
+                string json = File.ReadAllText(path, Encoding.UTF8).Trim();
+                if (json.Length == 0 || !json.StartsWith("{") || !json.EndsWith("}"))
+                {
+                    error = "File is not a valid JSON object.";
+                    return false;
+                }
+                var dates = new HashSet<string>(StringComparer.Ordinal);
+                foreach (Match m in Regex.Matches(json, "\"(\\d{4}-\\d{2}-\\d{2})\"\\s*:\\s*\\{[^}]*\"level\"\\s*:\\s*(-?\\d+)[^}]*\\}"))
+                    dates.Add(m.Groups[1].Value);
+                foreach (Match m in Regex.Matches(json, "\"(\\d{4}-\\d{2}-\\d{2})\"\\s*:\\s*(-?\\d+)"))
+                    dates.Add(m.Groups[1].Value);
+                entryCount = dates.Count;
+                string inner = json.Substring(1, json.Length - 2).Trim();
+                if (inner.Length > 0 && entryCount == 0)
+                {
+                    error = "No valid YYYY-MM-DD rating entries found.";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        public int ComputeStreak(DateTime today)
+        {
+            int streak = 0;
+            DateTime cursor = today.Date;
+            int todayLevel;
+            if (!TryGetLevel(cursor, out todayLevel))
+            {
+                // Keep streak alive in the morning before today is rated
+                cursor = cursor.AddDays(-1);
+            }
+            for (int i = 0; i < 400; i++)
+            {
+                int lvl;
+                if (!TryGetLevel(cursor, out lvl)) break;
+                if (lvl == LevelRest)
+                {
+                    cursor = cursor.AddDays(-1);
+                    continue;
+                }
+                if (lvl >= LevelLow)
+                {
+                    streak++;
+                    cursor = cursor.AddDays(-1);
+                    continue;
+                }
+                break; // LevelMissed
+            }
+            return streak;
+        }
+
+        public double ComputeAverage(int year, out int ratedWorkDays)
+        {
+            string prefix = year.ToString(CultureInfo.InvariantCulture) + "-";
+            int sum = 0;
+            ratedWorkDays = 0;
+            foreach (var kv in _ratings)
+            {
+                if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                if (kv.Value >= LevelMissed)
+                {
+                    sum += kv.Value;
+                    ratedWorkDays++;
+                }
+            }
+            return ratedWorkDays > 0 ? (double)sum / ratedWorkDays : 0.0;
+        }
+
+        public bool ReloadIfChanged()
+        {
+            try
+            {
+                if (!File.Exists(_path)) return false;
+                DateTime wt = File.GetLastWriteTimeUtc(_path);
+                if (wt > _lastWriteUtc)
+                {
+                    Load();
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void LoadPrefs()
+        {
+            try
+            {
+                if (!File.Exists(_prefsPath)) return;
+                foreach (string raw in File.ReadAllLines(_prefsPath, Encoding.UTF8))
+                {
+                    int idx = raw.IndexOf('=');
+                    if (idx <= 0) continue;
+                    string k = raw.Substring(0, idx).Trim();
+                    string v = raw.Substring(idx + 1).Trim();
+                    if (string.Equals(k, "nudge", StringComparison.OrdinalIgnoreCase)) NudgeEnabled = v != "0";
+                    else if (string.Equals(k, "autoBackup", StringComparison.OrdinalIgnoreCase)) AutoBackupEnabled = v != "0";
+                    else if (string.Equals(k, "backupFolder", StringComparison.OrdinalIgnoreCase)) BackupFolder = v;
+                    else if (string.Equals(k, "gitBackupDir", StringComparison.OrdinalIgnoreCase)) GitBackupDir = v;
+                    else if (string.Equals(k, "lastBackupUtc", StringComparison.OrdinalIgnoreCase)) LastBackupUtc = v;
+                    else if (string.Equals(k, "lastBackupStatus", StringComparison.OrdinalIgnoreCase) && v.Length > 0) LastBackupStatus = v;
+                }
+            }
+            catch { }
+        }
+
+        private void Load()
+        {
+            _ratings.Clear();
+            _notes.Clear();
+            try
+            {
+                if (!File.Exists(_path)) { _lastWriteUtc = DateTime.MinValue; return; }
+                string json = File.ReadAllText(_path, Encoding.UTF8);
+                _lastWriteUtc = File.GetLastWriteTimeUtc(_path);
+
+                // Match "YYYY-MM-DD": 3  OR  "YYYY-MM-DD": { "level": 3, "note": "..." }
+                var objMatches = Regex.Matches(json, "\"(\\d{4}-\\d{2}-\\d{2})\"\\s*:\\s*\\{([^}]*)\\}");
+                foreach (Match m in objMatches)
+                {
+                    string date = m.Groups[1].Value;
+                    string body = m.Groups[2].Value;
+                    var lm = Regex.Match(body, "\"level\"\\s*:\\s*(-?\\d+)");
+                    if (lm.Success)
+                    {
+                        int lvl;
+                        if (int.TryParse(lm.Groups[1].Value, out lvl))
+                            _ratings[date] = Math.Max(LevelRest, Math.Min(LevelPeak, lvl));
+                    }
+                    var nm = Regex.Match(body, "\"note\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+                    if (nm.Success)
+                        _notes[date] = nm.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\");
+                }
+
+                var intMatches = Regex.Matches(json, "\"(\\d{4}-\\d{2}-\\d{2})\"\\s*:\\s*(-?\\d+)");
+                foreach (Match m in intMatches)
+                {
+                    string date = m.Groups[1].Value;
+                    int lvl;
+                    if (int.TryParse(m.Groups[2].Value, out lvl) && !_ratings.ContainsKey(date))
+                        _ratings[date] = Math.Max(LevelRest, Math.Min(LevelPeak, lvl));
+                }
+                Version++;
+            }
+            catch { }
+        }
+
+        private void Save()
+        {
+            try
+            {
+                var keys = new List<string>(_ratings.Keys);
+                keys.Sort(StringComparer.Ordinal);
+                var sb = new StringBuilder();
+                sb.AppendLine("{");
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    string k = keys[i];
+                    int v = _ratings[k];
+                    string comma = i < keys.Count - 1 ? "," : "";
+                    string note;
+                    if (_notes.TryGetValue(k, out note) && !string.IsNullOrEmpty(note))
+                    {
+                        string esc = note.Replace("\\", "\\\\").Replace("\"", "\\\"");
+                        sb.AppendFormat(CultureInfo.InvariantCulture, "  \"{0}\": {{ \"level\": {1}, \"note\": \"{2}\" }}{3}\r\n", k, v, esc, comma);
+                    }
+                    else
+                    {
+                        sb.AppendFormat(CultureInfo.InvariantCulture, "  \"{0}\": {1}{2}\r\n", k, v, comma);
+                    }
+                }
+                sb.AppendLine("}");
+
+                string dir = Path.GetDirectoryName(_path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string tmp = _path + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                if (File.Exists(_path)) File.Delete(_path);
+                File.Move(tmp, _path);
+                _lastWriteUtc = File.GetLastWriteTimeUtc(_path);
+            }
+            catch { }
+        }
+    }
+
+    static class BackupManager
+    {
+        public static bool RunGit(string workDir, string args, int timeoutMs, out string output, out string error)
+        {
+            output = "";
+            error = "";
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "git",
+                    Arguments = args,
+                    WorkingDirectory = workDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
+                using (var p = System.Diagnostics.Process.Start(psi))
+                {
+                    var stdout = p.StandardOutput.ReadToEnd();
+                    var stderr = p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        error = "git " + args + " timed out.";
+                        return false;
+                    }
+                    output = (stdout ?? "").Trim();
+                    error = (stderr ?? "").Trim();
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        public static void AtomicCopy(string src, string dst)
+        {
+            string dir = Path.GetDirectoryName(dst);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string tmp = dst + ".tmp";
+            File.Copy(src, tmp, true);
+            if (File.Exists(dst)) File.Delete(dst);
+            File.Move(tmp, dst);
+        }
+
+        public static string SaveSafetyBackup(string activityPath, string appDir)
+        {
+            if (!File.Exists(activityPath)) return null;
+            string dir = Path.Combine(appDir, "output", "backups");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string dst = Path.Combine(dir, "activity-before-restore-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".json");
+            File.Copy(activityPath, dst, true);
+            return dst;
+        }
+
+        public static bool RunBackup(string activityPath, string backupFolder, string gitBackupDir, bool allowGit, out string summary, out string error)
+        {
+            var done = new List<string>();
+            var errs = new List<string>();
+
+            if (!File.Exists(activityPath))
+            {
+                summary = "";
+                error = "No activity.json yet.";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(backupFolder))
+            {
+                try
+                {
+                    if (!Directory.Exists(backupFolder)) Directory.CreateDirectory(backupFolder);
+                    AtomicCopy(activityPath, Path.Combine(backupFolder, "activity.json"));
+                    string snapDir = Path.Combine(backupFolder, "year-grid-snapshots");
+                    if (!Directory.Exists(snapDir)) Directory.CreateDirectory(snapDir);
+                    AtomicCopy(activityPath, Path.Combine(snapDir, "activity-" + DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture) + ".json"));
+                    done.Add("Cloud folder");
+                }
+                catch (Exception ex)
+                {
+                    errs.Add("Folder: " + ex.Message);
+                }
+            }
+
+            if (allowGit && !string.IsNullOrWhiteSpace(gitBackupDir))
+            {
+                try
+                {
+                    if (!Directory.Exists(Path.Combine(gitBackupDir, ".git")))
+                    {
+                        errs.Add("GitHub folder is not a git repo.");
+                    }
+                    else
+                    {
+                        string dst = Path.Combine(gitBackupDir, "activity.json");
+                        AtomicCopy(activityPath, dst);
+                        string o, e;
+                        if (!RunGit(gitBackupDir, "add activity.json", 15000, out o, out e))
+                        {
+                            errs.Add("git add: " + e);
+                        }
+                        else
+                        {
+                            RunGit(gitBackupDir, "status --porcelain -- activity.json", 10000, out o, out e);
+                            if (string.IsNullOrWhiteSpace(o))
+                            {
+                                done.Add("GitHub (up to date)");
+                            }
+                            else
+                            {
+                                string msg = "Backup activity " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                                if (!RunGit(gitBackupDir, "commit -m \"" + msg + "\"", 15000, out o, out e))
+                                {
+                                    errs.Add("git commit: " + (string.IsNullOrEmpty(e) ? o : e));
+                                }
+                                else if (!RunGit(gitBackupDir, "push", 30000, out o, out e))
+                                {
+                                    errs.Add("git push: " + (string.IsNullOrEmpty(e) ? o : e));
+                                }
+                                else
+                                {
+                                    done.Add("GitHub");
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errs.Add("GitHub: " + ex.Message);
+                }
+            }
+
+            summary = done.Count > 0 ? string.Join(" + ", done.ToArray()) : "";
+            error = errs.Count > 0 ? string.Join("; ", errs.ToArray()) : "";
+            return errs.Count == 0 && done.Count > 0;
+        }
+    }
+
     sealed class YearGridRenderer : IDisposable
     {
         private readonly string _monoName;
@@ -327,6 +806,10 @@ namespace YearGridWidget
         private readonly Color _cGreen2 = ColorTranslator.FromHtml("#006d32");
         private readonly Color _cGreen3 = ColorTranslator.FromHtml("#26a641");
         private readonly Color _cGreen4 = ColorTranslator.FromHtml("#39d353");
+        private readonly Color _cRestFill = ColorTranslator.FromHtml("#2b3f54");
+        private readonly Color _cRestBorder = ColorTranslator.FromHtml("#3c5873");
+        private readonly Color _cMissedFill = ColorTranslator.FromHtml("#11151b");
+        private readonly Color _cMissedBorder = ColorTranslator.FromHtml("#1c222b");
         private readonly Color _cGlow1 = Color.FromArgb(55, 0x39, 0xd3, 0x53);
         private readonly Color _cGlow1Dim = Color.FromArgb(24, 0x39, 0xd3, 0x53);
         private readonly Color _cGlow2 = Color.FromArgb(25, 0x39, 0xd3, 0x53);
@@ -372,6 +855,8 @@ namespace YearGridWidget
         private Bitmap _todayPatch;
         private int _todayPatchX, _todayPatchY;
         private int _lastTodayMinute = -1;
+        private int _lastActivityVersion = -1;
+        private ActivityStore _activity;
 
         // Layout metrics for dirty-rect invalidation
         private float _s, _contentX, _cardW, _headerY, _headerH, _cellRadius;
@@ -628,13 +1113,37 @@ namespace YearGridWidget
             _lastTodayMinute = -1;
         }
 
+        public void SetActivityStore(ActivityStore store)
+        {
+            _activity = store;
+            _cachedKey = "";
+            _lastActivityVersion = -1;
+        }
+
+        private Color ColorForLevel(int level)
+        {
+            switch (level)
+            {
+                case ActivityStore.LevelRest: return _cRestFill;
+                case ActivityStore.LevelMissed: return _cMissedFill;
+                case ActivityStore.LevelLow: return _cGreen1;
+                case ActivityStore.LevelGood: return _cGreen2;
+                case ActivityStore.LevelDeep: return _cGreen3;
+                case ActivityStore.LevelPeak: return _cGreen4;
+                default: return _cEmptyFill;
+            }
+        }
+
         public bool Update(DateTime now, int width, int height, bool showSeconds)
         {
-            string key = string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd}|{1}x{2}", now.Date, width, height);
+            int actVer = _activity != null ? _activity.Version : 0;
+            string key = string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd}|{1}x{2}|v{3}", now.Date, width, height, actVer);
             bool rebuilt = false;
-            if (_cachedKey != key || _canvas == null)
+            if (_cachedKey != key || _canvas == null || _lastActivityVersion != actVer)
             {
                 BuildBaseLayer(now, width, height);
+                _cachedKey = key;
+                _lastActivityVersion = actVer;
                 rebuilt = true;
             }
 
@@ -776,16 +1285,33 @@ namespace YearGridWidget
                 {
                     if (date < todayDate)
                     {
-                        int daysAgo = (todayDate - date).Days;
-                        float ratio = 1f - (float)daysAgo / Math.Max(1f, dayOfYear - 1);
-                        float opacity = 0.18f + 0.82f * ratio;
-                        Color fillCol = BlendColor(_cBg, _cGreen4, opacity);
-                        int borderAlpha = (int)Math.Round(8f + 16f * ratio);
-                        using (var b = new SolidBrush(fillCol))
-                        using (var p = new Pen(Color.FromArgb(borderAlpha, 255, 255, 255), 0.8f * s))
+                        int ratedLevel;
+                        if (_activity != null && _activity.TryGetLevel(date, out ratedLevel))
                         {
-                            _g.FillPath(b, cellPath);
-                            _g.DrawPath(p, cellPath);
+                            Color fillCol = ColorForLevel(ratedLevel);
+                            Color borderCol = ratedLevel == ActivityStore.LevelRest
+                                ? _cRestBorder
+                                : (ratedLevel == ActivityStore.LevelMissed ? _cMissedBorder : Color.FromArgb(14 + ratedLevel * 3, 255, 255, 255));
+                            using (var b = new SolidBrush(fillCol))
+                            using (var p = new Pen(borderCol, 0.9f * s))
+                            {
+                                _g.FillPath(b, cellPath);
+                                _g.DrawPath(p, cellPath);
+                            }
+                        }
+                        else
+                        {
+                            int daysAgo = (todayDate - date).Days;
+                            float ratio = 1f - (float)daysAgo / Math.Max(1f, dayOfYear - 1);
+                            float opacity = 0.18f + 0.82f * ratio;
+                            Color fillCol = BlendColor(_cBg, _cGreen4, opacity);
+                            int borderAlpha = (int)Math.Round(8f + 16f * ratio);
+                            using (var b = new SolidBrush(fillCol))
+                            using (var p = new Pen(Color.FromArgb(borderAlpha, 255, 255, 255), 0.8f * s))
+                            {
+                                _g.FillPath(b, cellPath);
+                                _g.DrawPath(p, cellPath);
+                            }
                         }
                     }
                     else if (date == todayDate)
@@ -812,11 +1338,26 @@ namespace YearGridWidget
 
             // Summary + Legend
             float legendY = gridY + gridH + legendGap;
-            string summary = daysLeftFull == 1
-                ? "Day " + dayOfYear + " of " + daysInYear + "   ·   1 day remaining after today"
-                : (daysLeftFull == 0
-                    ? "Day " + dayOfYear + " of " + daysInYear + "   ·   final day of " + year
-                    : "Day " + dayOfYear + " of " + daysInYear + "   ·   " + daysLeftFull + " days remaining after today");
+            bool hasActivity = _activity != null && _activity.Count > 0;
+            string summary;
+            if (hasActivity)
+            {
+                int streak = _activity.ComputeStreak(now);
+                int ratedWork;
+                double avg = _activity.ComputeAverage(year, out ratedWork);
+                string leftTxt = daysLeftFull == 0 ? "final day" : (daysLeftFull == 1 ? "1d left" : daysLeftFull + "d left");
+                summary = ratedWork > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "Day {0} of {1}   ·   Streak: {2}d   ·   Avg: {3:F1}/4   ·   {4}", dayOfYear, daysInYear, streak, avg, leftTxt)
+                    : string.Format(CultureInfo.InvariantCulture, "Day {0} of {1}   ·   Streak: {2}d   ·   {3}", dayOfYear, daysInYear, streak, leftTxt);
+            }
+            else
+            {
+                summary = daysLeftFull == 1
+                    ? "Day " + dayOfYear + " of " + daysInYear + "   ·   1 day remaining after today"
+                    : (daysLeftFull == 0
+                        ? "Day " + dayOfYear + " of " + daysInYear + "   ·   final day of " + year
+                        : "Day " + dayOfYear + " of " + daysInYear + "   ·   " + daysLeftFull + " days remaining after today");
+            }
             _g.DrawString(summary, _fLegend, _bMuted, gridX, legendY + 2f * s, _sfLeft);
 
             float lCell = 13f * s, lGap = 4f * s, lRadius = 2.5f * s;
@@ -837,21 +1378,55 @@ namespace YearGridWidget
             }
 
             cursorX -= 22f * s;
-            float[] rampStops = { 0.18f, 0.38f, 0.59f, 0.80f, 1.00f };
-            for (int i = rampStops.Length - 1; i >= 0; i--)
+            if (hasActivity)
             {
-                cursorX -= lCell;
-                using (var sp = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
-                using (var sb = new SolidBrush(BlendColor(_cBg, _cGreen4, rampStops[i])))
+                int[] levels = { ActivityStore.LevelMissed, ActivityStore.LevelLow, ActivityStore.LevelGood, ActivityStore.LevelDeep, ActivityStore.LevelPeak };
+                for (int i = levels.Length - 1; i >= 0; i--)
                 {
-                    _g.FillPath(sb, sp);
-                    _g.DrawPath(_pPassedBorder, sp);
+                    cursorX -= lCell;
+                    Color lc = ColorForLevel(levels[i]);
+                    Color lb = levels[i] == ActivityStore.LevelMissed ? _cMissedBorder : _pPassedBorder.Color;
+                    using (var sp = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
+                    using (var sb = new SolidBrush(lc))
+                    using (var lp = new Pen(lb, 0.9f * s))
+                    {
+                        _g.FillPath(sb, sp);
+                        _g.DrawPath(lp, sp);
+                    }
+                    if (i > 0) cursorX -= lGap;
                 }
-                if (i > 0) cursorX -= lGap;
-            }
+                cursorX -= (_g.MeasureString("0–4", _fLegend).Width + 6f * s);
+                _g.DrawString("0–4", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
 
-            cursorX -= (_g.MeasureString("Past", _fLegend).Width + 6f * s);
-            _g.DrawString("Past", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
+                cursorX -= (18f * s + lCell);
+                using (var spRest = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
+                using (var rb = new SolidBrush(_cRestFill))
+                using (var rp = new Pen(_cRestBorder, 0.9f * s))
+                {
+                    _g.FillPath(rb, spRest);
+                    _g.DrawPath(rp, spRest);
+                }
+                cursorX -= (_g.MeasureString("Rest", _fLegend).Width + 6f * s);
+                _g.DrawString("Rest", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
+            }
+            else
+            {
+                float[] rampStops = { 0.18f, 0.38f, 0.59f, 0.80f, 1.00f };
+                for (int i = rampStops.Length - 1; i >= 0; i--)
+                {
+                    cursorX -= lCell;
+                    using (var sp = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
+                    using (var sb = new SolidBrush(BlendColor(_cBg, _cGreen4, rampStops[i])))
+                    {
+                        _g.FillPath(sb, sp);
+                        _g.DrawPath(_pPassedBorder, sp);
+                    }
+                    if (i > 0) cursorX -= lGap;
+                }
+
+                cursorX -= (_g.MeasureString("Past", _fLegend).Width + 6f * s);
+                _g.DrawString("Past", _fLegend, _bMuted, cursorX, legendY + 2f * s, _sfLeft);
+            }
 
             cursorX -= (18f * s + lCell);
             using (var spEmpty = RoundedRect(cursorX, legendY + 3f * s, lCell, lCell, lRadius))
@@ -933,28 +1508,48 @@ namespace YearGridWidget
             if (forceAll || now.Minute != _lastTodayMinute)
             {
                 _g.DrawImageUnscaled(_todayPatch, _todayPatchX, _todayPatchY);
+                float dayT = (float)Math.Min(1.0, Math.Max(0.0, dayPct / 100.0));
+
+                int todayRated = 0;
+                bool isTodayRated = _activity != null && _activity.TryGetLevel(now.Date, out todayRated);
+                Color glowBase = _cGreen4;
+                if (isTodayRated)
+                {
+                    if (todayRated == ActivityStore.LevelRest) glowBase = Color.FromArgb(0x6b, 0x9b, 0xc7);
+                    else if (todayRated == ActivityStore.LevelMissed) glowBase = Color.FromArgb(0x3a, 0x42, 0x4d);
+                    else glowBase = ColorForLevel(todayRated);
+                }
+
                 using (var halo2 = RoundedRect(_todayRect.X - 5f * s, _todayRect.Y - 5f * s, _todayRect.Width + 10f * s, _todayRect.Height + 10f * s, _cellRadius + 3f * s))
-                    _g.FillPath(_bGlow2, halo2);
+                using (var hb2 = new SolidBrush(Color.FromArgb(isTodayRated && todayRated == ActivityStore.LevelMissed ? 14 : 26, glowBase.R, glowBase.G, glowBase.B)))
+                    _g.FillPath(hb2, halo2);
                 using (var halo1 = RoundedRect(_todayRect.X - 2.5f * s, _todayRect.Y - 2.5f * s, _todayRect.Width + 5f * s, _todayRect.Height + 5f * s, _cellRadius + 1.5f * s))
-                    _g.FillPath(_bGlow1, halo1);
+                using (var hb1 = new SolidBrush(Color.FromArgb(isTodayRated && todayRated == ActivityStore.LevelMissed ? 22 : 55, glowBase.R, glowBase.G, glowBase.B)))
+                    _g.FillPath(hb1, halo1);
 
                 using (var tPath = RoundedRect(_todayRect.X, _todayRect.Y, _todayRect.Width, _todayRect.Height, _cellRadius))
                 {
-                    float dayT = (float)Math.Min(1.0, Math.Max(0.0, dayPct / 100.0));
-                    // Full-cell subtle tint brightens smoothly from 00:00 -> 23:59
-                    using (var baseTint = new SolidBrush(BlendColor(_cEmptyFill, _cGreen4, 0.08f + 0.28f * dayT)))
-                        _g.FillPath(baseTint, tPath);
-
-                    // Bottom-to-top fill grows in BOTH height and brightness over the day
-                    Region oldClip = _g.Clip;
-                    _g.SetClip(tPath);
-                    float fillH = _todayRect.Height * dayT;
-                    if (fillH > 0.5f)
+                    if (isTodayRated)
                     {
-                        using (var progFill = new SolidBrush(BlendColor(_cGreen1, _cGreen4, 0.25f + 0.75f * dayT)))
-                            _g.FillRectangle(progFill, _todayRect.X, _todayRect.Y + (_todayRect.Height - fillH), _todayRect.Width, fillH + 1f);
+                        using (var rb = new SolidBrush(ColorForLevel(todayRated)))
+                            _g.FillPath(rb, tPath);
                     }
-                    _g.Clip = oldClip;
+                    else
+                    {
+                        // Unrated: whole-cell subtle tint + bottom-to-top fill brightening over the day
+                        using (var baseTint = new SolidBrush(BlendColor(_cEmptyFill, _cGreen4, 0.08f + 0.28f * dayT)))
+                            _g.FillPath(baseTint, tPath);
+
+                        Region oldClip = _g.Clip;
+                        _g.SetClip(tPath);
+                        float fillH = _todayRect.Height * dayT;
+                        if (fillH > 0.5f)
+                        {
+                            using (var progFill = new SolidBrush(BlendColor(_cGreen1, _cGreen4, 0.25f + 0.75f * dayT)))
+                                _g.FillRectangle(progFill, _todayRect.X, _todayRect.Y + (_todayRect.Height - fillH), _todayRect.Width, fillH + 1f);
+                        }
+                        _g.Clip = oldClip;
+                    }
 
                     // Faint full track + crisp clockwise border progress from 12 o'clock
                     using (var trackBorder = new Pen(Color.FromArgb(65, 240, 246, 252), 1.3f * s))
@@ -1058,28 +1653,43 @@ namespace YearGridWidget
     sealed class DesktopWidgetForm : Form
     {
         private readonly YearGridRenderer _renderer;
+        private readonly ActivityStore _activity;
         private readonly System.Windows.Forms.Timer _timer;
         private readonly NotifyIcon _tray;
+        private readonly ContextMenuStrip _menu;
         private readonly ToolStripMenuItem _miStatus;
+        private readonly ToolStripMenuItem _miToday;
+        private readonly ToolStripMenuItem _miYesterday;
+        private readonly ToolStripMenuItem _miLast7;
+        private readonly ToolStripMenuItem _miNudge;
+        private readonly ToolStripMenuItem _miBackup;
+        private readonly ToolStripMenuItem _miBackupStatus;
+        private readonly ToolStripMenuItem _miAutoBackup;
         private readonly ToolStripMenuItem _miAuto;
         private readonly ToolStripMenuItem _miLive;
         private readonly ToolStripMenuItem _miEco;
         private readonly ToolStripMenuItem _miPause;
         private readonly ToolStripMenuItem _miStartup;
+        private readonly System.Windows.Forms.Timer _backupDebounceTimer;
         private readonly uint _wmTaskbarCreated;
         private readonly bool _allowAttach;
         private readonly string _startupLnk;
+        private readonly string _appDir;
 
         private UpdateMode _mode = UpdateMode.Auto;
         private bool _sessionLocked = false;
         private bool _suspended = false;
         private bool _attached = false;
+        private bool _backupBusy = false;
         private int _lastMinute = -1;
+        private bool? _iconRatedState = null;
+        private string _lastNudgeDate = "";
         private Icon _trayIcon;
 
         public DesktopWidgetForm(bool allowAttach)
         {
             _allowAttach = allowAttach;
+            _appDir = Path.GetDirectoryName(Application.ExecutablePath);
             _startupLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "YearGridWidget.lnk");
             _wmTaskbarCreated = Native.RegisterWindowMessage("TaskbarCreated");
 
@@ -1089,11 +1699,57 @@ namespace YearGridWidget
             BackColor = ColorTranslator.FromHtml("#0d1117");
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.Opaque, true);
 
+            _activity = new ActivityStore(
+                Path.Combine(_appDir, "activity.json"),
+                Path.Combine(_appDir, "settings.ini"));
             _renderer = new YearGridRenderer();
+            _renderer.SetActivityStore(_activity);
 
             // Tray context menu
-            var menu = new ContextMenuStrip();
+            _menu = new ContextMenuStrip();
             _miStatus = new ToolStripMenuItem("Year Grid Widget") { Enabled = false };
+            _miToday = new ToolStripMenuItem("Today");
+            _miYesterday = new ToolStripMenuItem("Yesterday");
+            _miLast7 = new ToolStripMenuItem("Last 7 Days");
+            _miNudge = new ToolStripMenuItem("Evening Nudge (21:30)", null, (s, e) =>
+            {
+                _activity.SetNudge(!_activity.NudgeEnabled);
+                UpdateMenuChecks();
+            });
+            var miEditAct = new ToolStripMenuItem("Edit activity.json", null, (s, e) => OpenActivityFile());
+
+            // Backup & Restore submenu
+            _miBackup = new ToolStripMenuItem("Backup && Restore");
+            _miBackupStatus = new ToolStripMenuItem("Last backup: " + _activity.LastBackupStatus) { Enabled = false };
+            _miAutoBackup = new ToolStripMenuItem("Auto-Backup on Change", null, (s, e) =>
+            {
+                _activity.AutoBackupEnabled = !_activity.AutoBackupEnabled;
+                _activity.SavePrefs();
+                UpdateMenuChecks();
+            });
+            var miBackupNow = new ToolStripMenuItem("Backup Now", null, (s, e) => TriggerBackup(true, true));
+            var miSetCloud = new ToolStripMenuItem("Set Cloud Folder (Google Drive / OneDrive)…", null, (s, e) => ChooseBackupFolder());
+            var miSetGit = new ToolStripMenuItem("Set Private GitHub Backup Repo…", null, (s, e) => ChooseGitBackupRepo());
+            var miClearTargets = new ToolStripMenuItem("Clear Backup Targets", null, (s, e) => ClearBackupTargets());
+            var miRestoreCloud = new ToolStripMenuItem("Restore from Cloud Folder…", null, (s, e) => RestoreFromCloudFolder());
+            var miRestoreGit = new ToolStripMenuItem("Restore from GitHub Repo…", null, (s, e) => RestoreFromGitRepo());
+            var miExport = new ToolStripMenuItem("Export Backup File…", null, (s, e) => ExportBackupFile());
+            var miImport = new ToolStripMenuItem("Import / Restore File…", null, (s, e) => ImportBackupFile());
+
+            _miBackup.DropDownItems.Add(_miBackupStatus);
+            _miBackup.DropDownItems.Add(_miAutoBackup);
+            _miBackup.DropDownItems.Add(miBackupNow);
+            _miBackup.DropDownItems.Add(new ToolStripSeparator());
+            _miBackup.DropDownItems.Add(miSetCloud);
+            _miBackup.DropDownItems.Add(miSetGit);
+            _miBackup.DropDownItems.Add(miClearTargets);
+            _miBackup.DropDownItems.Add(new ToolStripSeparator());
+            _miBackup.DropDownItems.Add(miRestoreCloud);
+            _miBackup.DropDownItems.Add(miRestoreGit);
+            _miBackup.DropDownItems.Add(new ToolStripSeparator());
+            _miBackup.DropDownItems.Add(miExport);
+            _miBackup.DropDownItems.Add(miImport);
+
             _miAuto = new ToolStripMenuItem("Auto (1s / Eco on battery)", null, (s, e) => SetMode(UpdateMode.Auto));
             _miLive = new ToolStripMenuItem("Live (1s)", null, (s, e) => SetMode(UpdateMode.Live1s));
             _miEco = new ToolStripMenuItem("Eco (1m)", null, (s, e) => SetMode(UpdateMode.Eco1m));
@@ -1103,37 +1759,60 @@ namespace YearGridWidget
             var miOpen = new ToolStripMenuItem("Open Folder", null, (s, e) => OpenAppFolder());
             var miExit = new ToolStripMenuItem("Exit", null, (s, e) => Close());
 
-            menu.Items.Add(_miStatus);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(_miAuto);
-            menu.Items.Add(_miLive);
-            menu.Items.Add(_miEco);
-            menu.Items.Add(_miPause);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(miReattach);
-            menu.Items.Add(_miStartup);
-            menu.Items.Add(miOpen);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(miExit);
+            _menu.Items.Add(_miStatus);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_miToday);
+            _menu.Items.Add(_miYesterday);
+            _menu.Items.Add(_miLast7);
+            _menu.Items.Add(_miNudge);
+            _menu.Items.Add(miEditAct);
+            _menu.Items.Add(_miBackup);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_miAuto);
+            _menu.Items.Add(_miLive);
+            _menu.Items.Add(_miEco);
+            _menu.Items.Add(_miPause);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(miReattach);
+            _menu.Items.Add(_miStartup);
+            _menu.Items.Add(miOpen);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(miExit);
 
-            _trayIcon = CreateGridTrayIcon();
+            _menu.Opening += (s, e) => RebuildActivityMenus();
+
+            _trayIcon = CreateGridTrayIcon(false);
             _tray = new NotifyIcon
             {
                 Icon = _trayIcon,
                 Text = "Year Grid Widget",
-                ContextMenuStrip = menu,
+                ContextMenuStrip = _menu,
                 Visible = true
             };
             _tray.DoubleClick += (s, e) => SetMode(_mode == UpdateMode.Paused ? UpdateMode.Auto : UpdateMode.Paused);
+            _tray.BalloonTipClicked += (s, e) =>
+            {
+                try { _menu.Show(Cursor.Position); } catch { }
+            };
 
             _timer = new System.Windows.Forms.Timer();
             _timer.Tick += OnTimerTick;
+
+            _backupDebounceTimer = new System.Windows.Forms.Timer { Interval = 20000 };
+            _backupDebounceTimer.Tick += (s, e) =>
+            {
+                _backupDebounceTimer.Stop();
+                if (_activity.AutoBackupEnabled)
+                    TriggerBackup(false, !Native.IsLowBatteryOrSaver());
+            };
 
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
+            RebuildActivityMenus();
             UpdateMenuChecks();
+            UpdateTrayBadgeAndTooltip();
         }
 
         protected override CreateParams CreateParams
@@ -1258,6 +1937,12 @@ namespace YearGridWidget
         private void RenderAndInvalidate(bool full)
         {
             DateTime now = DateTime.Now;
+            if (now.Minute != _lastMinute)
+            {
+                if (_activity.ReloadIfChanged()) full = true;
+                MaybeShowEveningNudge(now);
+            }
+
             Size sz = Native.GetPhysicalPrimarySize();
             bool showSeconds = ShouldUseSeconds();
             bool rebuilt = _renderer.Update(now, sz.Width, sz.Height, showSeconds);
@@ -1265,6 +1950,7 @@ namespace YearGridWidget
             if (full || rebuilt)
             {
                 Invalidate();
+                UpdateTrayBadgeAndTooltip();
                 if (rebuilt) Native.TrimMemory();
             }
             else
@@ -1275,9 +1961,365 @@ namespace YearGridWidget
                 if (now.Minute != _lastMinute)
                 {
                     Invalidate(_renderer.DirtyToday);
+                    UpdateTrayBadgeAndTooltip();
                 }
             }
             _lastMinute = now.Minute;
+        }
+
+        private void MaybeShowEveningNudge(DateTime now)
+        {
+            if (!_activity.NudgeEnabled) return;
+            string todayKey = ActivityStore.DateKey(now);
+            if (_lastNudgeDate == todayKey) return;
+            if (_activity.HasToday(now)) return;
+            if (now.Hour > 21 || (now.Hour == 21 && now.Minute >= 30))
+            {
+                _lastNudgeDate = todayKey;
+                try
+                {
+                    _tray.ShowBalloonTip(8000, "Log today's focus", "Right-click the tray icon to rate today (Rest or 0–4).", ToolTipIcon.Info);
+                }
+                catch { }
+            }
+        }
+
+        private void PopulateRatingSubmenu(ToolStripMenuItem parent, DateTime date)
+        {
+            parent.DropDownItems.Clear();
+            int current;
+            bool hasCurrent = _activity.TryGetLevel(date, out current);
+            int[] order = { ActivityStore.LevelPeak, ActivityStore.LevelDeep, ActivityStore.LevelGood, ActivityStore.LevelLow, ActivityStore.LevelMissed, ActivityStore.LevelRest };
+            foreach (int lvl in order)
+            {
+                int capturedLvl = lvl;
+                DateTime capturedDate = date;
+                string label = lvl == ActivityStore.LevelRest ? "Rest / Off"
+                    : (lvl == ActivityStore.LevelMissed ? "0 · Missed"
+                    : (lvl == ActivityStore.LevelLow ? "1 · Low (~1–2h)"
+                    : (lvl == ActivityStore.LevelGood ? "2 · Good (~3–4h)"
+                    : (lvl == ActivityStore.LevelDeep ? "3 · Deep (~5–6h)"
+                    : "4 · Peak (7h+)"))));
+                var item = new ToolStripMenuItem(label, null, (s, e) => ApplyRating(capturedDate, capturedLvl))
+                {
+                    Checked = hasCurrent && current == lvl
+                };
+                parent.DropDownItems.Add(item);
+            }
+            parent.DropDownItems.Add(new ToolStripSeparator());
+            var clearItem = new ToolStripMenuItem("Clear rating", null, (s, e) => ApplyRating(date, null))
+            {
+                Enabled = hasCurrent
+            };
+            parent.DropDownItems.Add(clearItem);
+        }
+
+        private void RebuildActivityMenus()
+        {
+            DateTime today = DateTime.Now.Date;
+            int tLvl;
+            string tTxt = _activity.TryGetLevel(today, out tLvl) ? ActivityStore.LevelShort(tLvl) : "Unrated";
+            _miToday.Text = string.Format(CultureInfo.InvariantCulture, "Today ({0:MMM dd})  [{1}]", today, tTxt);
+            PopulateRatingSubmenu(_miToday, today);
+
+            DateTime yest = today.AddDays(-1);
+            int yLvl;
+            string yTxt = _activity.TryGetLevel(yest, out yLvl) ? ActivityStore.LevelShort(yLvl) : "Unrated";
+            _miYesterday.Text = string.Format(CultureInfo.InvariantCulture, "Yesterday ({0:MMM dd})  [{1}]", yest, yTxt);
+            PopulateRatingSubmenu(_miYesterday, yest);
+
+            _miLast7.DropDownItems.Clear();
+            for (int d = 0; d < 7; d++)
+            {
+                DateTime dt = today.AddDays(-d);
+                int lvl;
+                string tag = _activity.TryGetLevel(dt, out lvl) ? ActivityStore.LevelLabel(lvl) : "Unrated";
+                var dayItem = new ToolStripMenuItem(string.Format(CultureInfo.InvariantCulture, "{0:ddd MMM dd}  —  {1}", dt, tag));
+                PopulateRatingSubmenu(dayItem, dt);
+                _miLast7.DropDownItems.Add(dayItem);
+            }
+        }
+
+        private void ApplyRating(DateTime date, int? level)
+        {
+            _activity.SetLevel(date, level);
+            RenderAndInvalidate(true);
+            UpdateTrayBadgeAndTooltip();
+            if (_activity.AutoBackupEnabled && (!string.IsNullOrWhiteSpace(_activity.BackupFolder) || !string.IsNullOrWhiteSpace(_activity.GitBackupDir)))
+            {
+                _backupDebounceTimer.Stop();
+                _backupDebounceTimer.Start();
+            }
+        }
+
+        private bool HasBackupTarget()
+        {
+            return !string.IsNullOrWhiteSpace(_activity.BackupFolder) || !string.IsNullOrWhiteSpace(_activity.GitBackupDir);
+        }
+
+        private void TriggerBackup(bool showSuccessToast, bool allowGit)
+        {
+            if (_backupBusy) return;
+            if (!HasBackupTarget())
+            {
+                if (showSuccessToast)
+                    MessageBox.Show("Configure a Cloud Folder (Google Drive / OneDrive) or Private GitHub Backup Repo first.", "Year Grid Backup", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            _activity.EnsureFileExists();
+            _backupBusy = true;
+            _miBackupStatus.Text = "Backing up…";
+
+            string actPath = _activity.FilePath;
+            string cloudDir = _activity.BackupFolder;
+            string gitDir = _activity.GitBackupDir;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string summary, err;
+                bool ok = BackupManager.RunBackup(actPath, cloudDir, gitDir, allowGit, out summary, out err);
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        _backupBusy = false;
+                        string stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                        if (ok)
+                        {
+                            _activity.LastBackupUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                            _activity.LastBackupStatus = stamp + " (" + summary + ")";
+                            _activity.SavePrefs();
+                            UpdateBackupStatusLabel();
+                            if (showSuccessToast)
+                                _tray.ShowBalloonTip(5000, "Backup complete", "Saved to " + summary + ".", ToolTipIcon.Info);
+                        }
+                        else
+                        {
+                            _activity.LastBackupStatus = "Failed: " + (string.IsNullOrEmpty(err) ? "Unknown error" : err);
+                            _activity.SavePrefs();
+                            UpdateBackupStatusLabel();
+                            _tray.ShowBalloonTip(8000, "Backup failed", string.IsNullOrEmpty(err) ? "Check backup settings." : err, ToolTipIcon.Warning);
+                        }
+                    }));
+                }
+                catch { _backupBusy = false; }
+            });
+        }
+
+        private void UpdateBackupStatusLabel()
+        {
+            string s = _activity.LastBackupStatus ?? "Never";
+            if (s.Length > 52) s = s.Substring(0, 49) + "…";
+            _miBackupStatus.Text = "Last backup: " + s;
+        }
+
+        private void ChooseBackupFolder()
+        {
+            using (var dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "Choose a synced Cloud folder (e.g., Google Drive or OneDrive) for activity.json backups:";
+                if (!string.IsNullOrWhiteSpace(_activity.BackupFolder) && Directory.Exists(_activity.BackupFolder))
+                    dlg.SelectedPath = _activity.BackupFolder;
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    _activity.BackupFolder = dlg.SelectedPath;
+                    _activity.SavePrefs();
+                    UpdateMenuChecks();
+                    TriggerBackup(true, false);
+                }
+            }
+        }
+
+        private void ChooseGitBackupRepo()
+        {
+            using (var dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "Select a local clone of a PRIVATE GitHub repo for activity.json backups (never the public app repo):";
+                if (!string.IsNullOrWhiteSpace(_activity.GitBackupDir) && Directory.Exists(_activity.GitBackupDir))
+                    dlg.SelectedPath = _activity.GitBackupDir;
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    string picked = Path.GetFullPath(dlg.SelectedPath).TrimEnd('\\');
+                    string appFull = Path.GetFullPath(_appDir).TrimEnd('\\');
+                    if (string.Equals(picked, appFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        MessageBox.Show("Please pick a separate PRIVATE GitHub backup repo instead of the app folder (so personal logs aren't pushed to the public repo).", "Choose Separate Repo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    if (!Directory.Exists(Path.Combine(picked, ".git")))
+                    {
+                        MessageBox.Show("That folder is not a Git repository (no .git folder found). Clone your private backup repo first.", "Not a Git Repository", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    _activity.GitBackupDir = picked;
+                    _activity.SavePrefs();
+                    UpdateMenuChecks();
+                    TriggerBackup(true, true);
+                }
+            }
+        }
+
+        private void ClearBackupTargets()
+        {
+            if (!HasBackupTarget()) return;
+            if (MessageBox.Show("Clear configured Cloud Folder and GitHub backup repo paths?", "Clear Backup Targets", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            {
+                _activity.BackupFolder = "";
+                _activity.GitBackupDir = "";
+                _activity.SavePrefs();
+                UpdateMenuChecks();
+            }
+        }
+
+        private void RestoreFromCloudFolder()
+        {
+            if (string.IsNullOrWhiteSpace(_activity.BackupFolder))
+            {
+                MessageBox.Show("No Cloud Folder is configured yet.", "Restore from Cloud Folder", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string candidate = Path.Combine(_activity.BackupFolder, "activity.json");
+            ConfirmAndRestore(candidate, "Cloud Folder");
+        }
+
+        private void RestoreFromGitRepo()
+        {
+            if (string.IsNullOrWhiteSpace(_activity.GitBackupDir))
+            {
+                MessageBox.Show("No private GitHub backup repo is configured yet.", "Restore from GitHub", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (_backupBusy) return;
+            _backupBusy = true;
+            string gitDir = _activity.GitBackupDir;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string o, e;
+                bool ok = BackupManager.RunGit(gitDir, "pull --ff-only", 30000, out o, out e);
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        _backupBusy = false;
+                        if (!ok)
+                        {
+                            MessageBox.Show("git pull failed:\n" + (string.IsNullOrEmpty(e) ? o : e), "Restore from GitHub", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+                        ConfirmAndRestore(Path.Combine(gitDir, "activity.json"), "GitHub backup repo");
+                    }));
+                }
+                catch { _backupBusy = false; }
+            });
+        }
+
+        private void ExportBackupFile()
+        {
+            _activity.EnsureFileExists();
+            using (var dlg = new SaveFileDialog())
+            {
+                dlg.Title = "Export Year Grid Backup";
+                dlg.Filter = "JSON backup (*.json)|*.json|All files (*.*)|*.*";
+                dlg.FileName = "year-grid-activity-" + DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".json";
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    try
+                    {
+                        BackupManager.AtomicCopy(_activity.FilePath, dlg.FileName);
+                        _tray.ShowBalloonTip(5000, "Backup exported", Path.GetFileName(dlg.FileName), ToolTipIcon.Info);
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show("Export failed:\n" + ex.Message, "Export Backup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
+            }
+        }
+
+        private void ImportBackupFile()
+        {
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "Restore Year Grid Backup";
+                dlg.Filter = "JSON backup (*.json)|*.json|All files (*.*)|*.*";
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    ConfirmAndRestore(dlg.FileName, Path.GetFileName(dlg.FileName));
+                }
+            }
+        }
+
+        private void ConfirmAndRestore(string backupPath, string sourceLabel)
+        {
+            int count;
+            string err;
+            if (!ActivityStore.ValidateJsonFile(backupPath, out count, out err))
+            {
+                MessageBox.Show("Cannot restore from " + sourceLabel + ":\n" + err, "Restore Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            DateTime wt = File.GetLastWriteTime(backupPath);
+            string msg = string.Format(CultureInfo.InvariantCulture,
+                "Restore {0} logged day(s) from {1}?\nBackup modified: {2:yyyy-MM-dd HH:mm}\n\nA safety copy of your current activity.json will be saved under output\\backups\\.",
+                count, sourceLabel, wt);
+            if (MessageBox.Show(msg, "Confirm Restore", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+
+            try
+            {
+                BackupManager.SaveSafetyBackup(_activity.FilePath, _appDir);
+                BackupManager.AtomicCopy(backupPath, _activity.FilePath);
+                _activity.ReloadNow();
+                RenderAndInvalidate(true);
+                UpdateTrayBadgeAndTooltip();
+                _tray.ShowBalloonTip(5000, "Restore complete", "Restored " + count + " logged day(s).", ToolTipIcon.Info);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Restore failed:\n" + ex.Message, "Restore Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void UpdateTrayBadgeAndTooltip()
+        {
+            DateTime today = DateTime.Now.Date;
+            int tLvl;
+            bool rated = _activity.TryGetLevel(today, out tLvl);
+            if (!_iconRatedState.HasValue || _iconRatedState.Value != rated)
+            {
+                Icon next = CreateGridTrayIcon(!rated);
+                Icon prev = _trayIcon;
+                _trayIcon = next;
+                _tray.Icon = _trayIcon;
+                if (prev != null) prev.Dispose();
+                _iconRatedState = rated;
+            }
+
+            string todayStr = rated ? ActivityStore.LevelLabel(tLvl) : "Unrated";
+            string tip = _activity.Count > 0
+                ? string.Format(CultureInfo.InvariantCulture, "Year Grid · {0} · Streak {1}d", todayStr, _activity.ComputeStreak(today))
+                : "Year Grid · " + todayStr;
+            if (tip.Length > 63) tip = tip.Substring(0, 63);
+            _tray.Text = tip;
+
+            if (_mode != UpdateMode.Paused)
+            {
+                _miStatus.Text = "Today: " + todayStr + (_attached ? " · Behind Icons" : "");
+            }
+        }
+
+        private void OpenActivityFile()
+        {
+            try
+            {
+                if (!File.Exists(_activity.FilePath))
+                {
+                    File.WriteAllText(_activity.FilePath, "{\r\n}\r\n", new UTF8Encoding(false));
+                }
+                System.Diagnostics.Process.Start("notepad.exe", "\"" + _activity.FilePath + "\"");
+            }
+            catch { }
         }
 
         private void ScheduleNextTick()
@@ -1323,7 +2365,10 @@ namespace YearGridWidget
             _miLive.Checked = _mode == UpdateMode.Live1s;
             _miEco.Checked = _mode == UpdateMode.Eco1m;
             _miPause.Checked = _mode == UpdateMode.Paused;
+            _miNudge.Checked = _activity.NudgeEnabled;
+            _miAutoBackup.Checked = _activity.AutoBackupEnabled;
             _miStartup.Checked = File.Exists(_startupLnk);
+            UpdateBackupStatusLabel();
         }
 
         private void ToggleStartup()
@@ -1401,7 +2446,7 @@ namespace YearGridWidget
             RenderAndInvalidate(true);
         }
 
-        private static Icon CreateGridTrayIcon()
+        private static Icon CreateGridTrayIcon(bool showUnratedDot)
         {
             using (var bmp = new Bitmap(16, 16, PixelFormat.Format32bppArgb))
             using (var g = Graphics.FromImage(bmp))
@@ -1419,6 +2464,14 @@ namespace YearGridWidget
                 {
                     using (var b = new SolidBrush(cols[i]))
                         g.FillRectangle(b, xs[i], ys[i], 5, 5);
+                }
+                if (showUnratedDot)
+                {
+                    // Subtle amber dot in top-right until today is logged
+                    using (var ring = new SolidBrush(ColorTranslator.FromHtml("#0d1117")))
+                        g.FillEllipse(ring, 9, 0, 7, 7);
+                    using (var dot = new SolidBrush(ColorTranslator.FromHtml("#f0b429")))
+                        g.FillEllipse(dot, 10, 1, 5, 5);
                 }
                 IntPtr hIcon = bmp.GetHicon();
                 try
@@ -1438,6 +2491,8 @@ namespace YearGridWidget
             {
                 _timer.Stop();
                 _timer.Dispose();
+                _backupDebounceTimer.Stop();
+                _backupDebounceTimer.Dispose();
                 SystemEvents.SessionSwitch -= OnSessionSwitch;
                 SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                 SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
@@ -1465,12 +2520,14 @@ namespace YearGridWidget
 
             string previewPath = null;
             string simDate = null;
+            string activityPath = null;
             bool allowAttach = true;
 
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--preview" && i + 1 < args.Length) previewPath = args[++i];
                 else if (args[i] == "--simulate" && i + 1 < args.Length) simDate = args[++i];
+                else if (args[i] == "--activity" && i + 1 < args.Length) activityPath = args[++i];
                 else if (args[i] == "--no-attach") allowAttach = false;
             }
 
@@ -1482,6 +2539,10 @@ namespace YearGridWidget
                 Size sz = Native.GetPhysicalPrimarySize();
                 using (var r = new YearGridRenderer())
                 {
+                    if (!string.IsNullOrEmpty(activityPath))
+                    {
+                        r.SetActivityStore(new ActivityStore(activityPath, activityPath + ".ini"));
+                    }
                     r.Update(dt, sz.Width, sz.Height, true);
                     string dir = Path.GetDirectoryName(previewPath);
                     if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);

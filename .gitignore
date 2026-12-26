@@ -2,3 +2,5 @@ output/
 *.tmp
 *.exe
 *.pdb
+activity.json
+settings.ini
