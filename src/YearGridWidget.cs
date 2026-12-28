@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -144,6 +145,17 @@ namespace YearGridWidget
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        public const uint MOD_ALT = 0x0001;
+        public const uint MOD_WIN = 0x0008;
+        public const uint MOD_NOREPEAT = 0x4000;
+        public const int WM_HOTKEY = 0x0312;
 
         public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
@@ -312,6 +324,283 @@ namespace YearGridWidget
         Paused
     }
 
+    sealed class ActivityEntry
+    {
+        public int Level { get; set; }
+        public string Note { get; set; }
+        public Dictionary<string, object> ExtraFields { get; set; }
+
+        public ActivityEntry Clone()
+        {
+            Dictionary<string, object> extraCopy = null;
+            if (ExtraFields != null && ExtraFields.Count > 0)
+            {
+                extraCopy = new Dictionary<string, object>(ExtraFields, StringComparer.Ordinal);
+            }
+            return new ActivityEntry
+            {
+                Level = Level,
+                Note = Note,
+                ExtraFields = extraCopy
+            };
+        }
+    }
+
+    sealed class YearStats
+    {
+        public int Year { get; set; }
+        public int CurrentStreak { get; set; }
+        public int YearLongestStreak { get; set; }
+        public DateTime YearLongestStart { get; set; }
+        public DateTime YearLongestEnd { get; set; }
+        public int AllTimeLongestStreak { get; set; }
+        public int RatedWorkDays { get; set; }
+        public int RestDays { get; set; }
+        public int UnloggedPastDays { get; set; }
+        public int NotesCount { get; set; }
+        public double Average { get; set; }
+        public double[] MonthlyAvg { get; set; }
+        public int[] MonthlyWorkCount { get; set; }
+        public double[] WeekdayAvg { get; set; }
+        public int[] WeekdayWorkCount { get; set; }
+        public int? StrongestWeekday { get; set; }
+        public int? WeakestWeekday { get; set; }
+        private readonly Dictionary<int, int> _levelCounts = new Dictionary<int, int>();
+
+        public YearStats()
+        {
+            MonthlyAvg = new double[12];
+            MonthlyWorkCount = new int[12];
+            WeekdayAvg = new double[7];
+            WeekdayWorkCount = new int[7];
+        }
+
+        public void SetLevelCount(int level, int count)
+        {
+            _levelCounts[level] = count;
+        }
+
+        public int GetLevelCount(int level)
+        {
+            int cnt;
+            return _levelCounts.TryGetValue(level, out cnt) ? cnt : 0;
+        }
+    }
+
+    enum MergeChoice
+    {
+        KeepLocal,
+        UseIncoming
+    }
+
+    sealed class MergeConflict
+    {
+        public string DateKey { get; set; }
+        public ActivityEntry Local { get; set; }
+        public ActivityEntry Incoming { get; set; }
+    }
+
+    sealed class MergePlan
+    {
+        public Dictionary<string, ActivityEntry> OnlyLocal { get; set; }
+        public Dictionary<string, ActivityEntry> OnlyIncoming { get; set; }
+        public Dictionary<string, ActivityEntry> IdenticalMerged { get; set; }
+        public List<MergeConflict> Conflicts { get; set; }
+        public int IdenticalCount { get { return IdenticalMerged.Count; } }
+
+        public MergePlan()
+        {
+            OnlyLocal = new Dictionary<string, ActivityEntry>(StringComparer.Ordinal);
+            OnlyIncoming = new Dictionary<string, ActivityEntry>(StringComparer.Ordinal);
+            IdenticalMerged = new Dictionary<string, ActivityEntry>(StringComparer.Ordinal);
+            Conflicts = new List<MergeConflict>();
+        }
+    }
+
+    static class ActivityMerge
+    {
+        public static string NormalizeNote(string note)
+        {
+            if (string.IsNullOrEmpty(note)) return "";
+            return note.Replace("\r\n", "\n").Trim();
+        }
+
+        private static Dictionary<string, object> MergeExtras(ActivityEntry primary, ActivityEntry secondary)
+        {
+            if ((primary.ExtraFields == null || primary.ExtraFields.Count == 0) &&
+                (secondary.ExtraFields == null || secondary.ExtraFields.Count == 0))
+            {
+                return null;
+            }
+            var merged = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (secondary.ExtraFields != null)
+            {
+                foreach (var kv in secondary.ExtraFields) merged[kv.Key] = kv.Value;
+            }
+            if (primary.ExtraFields != null)
+            {
+                foreach (var kv in primary.ExtraFields) merged[kv.Key] = kv.Value;
+            }
+            return merged;
+        }
+
+        public static bool EntriesEqual(ActivityEntry a, ActivityEntry b)
+        {
+            if (a == null && b == null) return true;
+            if (a == null || b == null) return false;
+            return a.Level == b.Level &&
+                   string.Equals(NormalizeNote(a.Note), NormalizeNote(b.Note), StringComparison.Ordinal);
+        }
+
+        public static MergePlan ComputeThreeWay(
+            IDictionary<string, ActivityEntry> baseEntries,
+            IDictionary<string, ActivityEntry> local,
+            IDictionary<string, ActivityEntry> remote)
+        {
+            var plan = new MergePlan();
+            var allKeys = new HashSet<string>(StringComparer.Ordinal);
+            if (baseEntries != null) foreach (string k in baseEntries.Keys) allKeys.Add(k);
+            if (local != null) foreach (string k in local.Keys) allKeys.Add(k);
+            if (remote != null) foreach (string k in remote.Keys) allKeys.Add(k);
+
+            var sorted = new List<string>(allKeys);
+            sorted.Sort(StringComparer.Ordinal);
+
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                string k = sorted[i];
+                ActivityEntry b = null, l = null, r = null;
+                bool hasB = baseEntries != null && baseEntries.TryGetValue(k, out b);
+                bool hasL = local != null && local.TryGetValue(k, out l);
+                bool hasR = remote != null && remote.TryGetValue(k, out r);
+
+                if (hasL && hasR)
+                {
+                    if (EntriesEqual(l, r))
+                    {
+                        var kept = l.Clone();
+                        kept.ExtraFields = MergeExtras(l, r);
+                        plan.IdenticalMerged[k] = kept;
+                    }
+                    else if (hasB && EntriesEqual(r, b))
+                    {
+                        // Remote did not touch this date since base -> keep local edit automatically
+                        var kept = l.Clone();
+                        kept.ExtraFields = MergeExtras(l, r);
+                        plan.OnlyLocal[k] = kept;
+                    }
+                    else if (hasB && EntriesEqual(l, b))
+                    {
+                        // Local did not touch this date since base -> accept remote edit automatically
+                        var kept = r.Clone();
+                        kept.ExtraFields = MergeExtras(r, l);
+                        plan.OnlyIncoming[k] = kept;
+                    }
+                    else
+                    {
+                        plan.Conflicts.Add(new MergeConflict
+                        {
+                            DateKey = k,
+                            Local = l.Clone(),
+                            Incoming = r.Clone()
+                        });
+                    }
+                }
+                else if (hasL && !hasR)
+                {
+                    if (hasB && EntriesEqual(l, b))
+                    {
+                        // Deleted on remote while unchanged locally -> omit (respect deletion)
+                        continue;
+                    }
+                    plan.OnlyLocal[k] = l.Clone();
+                }
+                else if (!hasL && hasR)
+                {
+                    if (hasB && EntriesEqual(r, b))
+                    {
+                        // Deleted locally while unchanged remotely -> omit (respect deletion)
+                        continue;
+                    }
+                    plan.OnlyIncoming[k] = r.Clone();
+                }
+            }
+            return plan;
+        }
+
+        public static MergePlan Compute(IDictionary<string, ActivityEntry> local, IDictionary<string, ActivityEntry> incoming)
+        {
+            var plan = new MergePlan();
+            var allKeys = new HashSet<string>(StringComparer.Ordinal);
+            if (local != null) foreach (string k in local.Keys) allKeys.Add(k);
+            if (incoming != null) foreach (string k in incoming.Keys) allKeys.Add(k);
+
+            var sorted = new List<string>(allKeys);
+            sorted.Sort(StringComparer.Ordinal);
+
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                string k = sorted[i];
+                ActivityEntry l = null;
+                ActivityEntry r = null;
+                bool hasL = local != null && local.TryGetValue(k, out l);
+                bool hasR = incoming != null && incoming.TryGetValue(k, out r);
+
+                if (hasL && !hasR)
+                {
+                    plan.OnlyLocal[k] = l.Clone();
+                }
+                else if (!hasL && hasR)
+                {
+                    plan.OnlyIncoming[k] = r.Clone();
+                }
+                else if (hasL && hasR)
+                {
+                    bool sameLevel = l.Level == r.Level;
+                    bool sameNote = string.Equals(NormalizeNote(l.Note), NormalizeNote(r.Note), StringComparison.Ordinal);
+                    if (sameLevel && sameNote)
+                    {
+                        var kept = l.Clone();
+                        kept.ExtraFields = MergeExtras(l, r);
+                        plan.IdenticalMerged[k] = kept;
+                    }
+                    else
+                    {
+                        plan.Conflicts.Add(new MergeConflict
+                        {
+                            DateKey = k,
+                            Local = l.Clone(),
+                            Incoming = r.Clone()
+                        });
+                    }
+                }
+            }
+            return plan;
+        }
+
+        public static Dictionary<string, ActivityEntry> Apply(MergePlan plan, IDictionary<string, MergeChoice> choices)
+        {
+            var result = new Dictionary<string, ActivityEntry>(StringComparer.Ordinal);
+            foreach (var kv in plan.OnlyLocal) result[kv.Key] = kv.Value.Clone();
+            foreach (var kv in plan.OnlyIncoming) result[kv.Key] = kv.Value.Clone();
+            foreach (var kv in plan.IdenticalMerged) result[kv.Key] = kv.Value.Clone();
+
+            for (int i = 0; i < plan.Conflicts.Count; i++)
+            {
+                MergeConflict c = plan.Conflicts[i];
+                MergeChoice choice = MergeChoice.KeepLocal;
+                if (choices != null && choices.ContainsKey(c.DateKey))
+                    choice = choices[c.DateKey];
+
+                ActivityEntry picked = (choice == MergeChoice.UseIncoming ? c.Incoming : c.Local).Clone();
+                ActivityEntry other = choice == MergeChoice.UseIncoming ? c.Local : c.Incoming;
+                picked.ExtraFields = MergeExtras(picked, other);
+                result[c.DateKey] = picked;
+            }
+            return result;
+        }
+    }
+
     sealed class ActivityStore
     {
         public const int LevelRest = -1;
@@ -323,24 +612,35 @@ namespace YearGridWidget
 
         private readonly string _path;
         private readonly string _prefsPath;
-        private readonly Dictionary<string, int> _ratings = new Dictionary<string, int>(StringComparer.Ordinal);
-        private readonly Dictionary<string, string> _notes = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ActivityEntry> _entries = new Dictionary<string, ActivityEntry>(StringComparer.Ordinal);
+        private Dictionary<string, object> _extraTopLevel = new Dictionary<string, object>(StringComparer.Ordinal);
         private DateTime _lastWriteUtc = DateTime.MinValue;
+        private long _lastFileLength = -1;
 
         public bool NudgeEnabled { get; set; }
+        public string ReminderTimes { get; set; }
+        public int SnoozeMinutes { get; set; }
+        public int MaxSnoozes { get; set; }
+        public bool ToastActionsEnabled { get; set; }
+        public bool ShowTodayProgressWhenRated { get; set; }
         public bool AutoBackupEnabled { get; set; }
         public string BackupFolder { get; set; }
         public string GitBackupDir { get; set; }
         public string LastBackupUtc { get; set; }
         public string LastBackupStatus { get; set; }
         public int Version { get; private set; }
-        public int Count { get { return _ratings.Count; } }
+        public int Count { get { return _entries.Count; } }
 
         public ActivityStore(string path, string prefsPath)
         {
             _path = path;
             _prefsPath = prefsPath;
             NudgeEnabled = true;
+            ReminderTimes = "21:30";
+            SnoozeMinutes = 30;
+            MaxSnoozes = 3;
+            ToastActionsEnabled = true;
+            ShowTodayProgressWhenRated = true;
             AutoBackupEnabled = true;
             BackupFolder = "";
             GitBackupDir = "";
@@ -355,6 +655,17 @@ namespace YearGridWidget
         public static string DateKey(DateTime dt)
         {
             return dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
+
+        public static bool IsValidDateKey(string key)
+        {
+            DateTime dt;
+            return TryParseDateKey(key, out dt);
+        }
+
+        public static bool TryParseDateKey(string key, out DateTime dt)
+        {
+            return DateTime.TryParseExact(key, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out dt);
         }
 
         public static string LevelLabel(int level)
@@ -387,12 +698,41 @@ namespace YearGridWidget
 
         public bool TryGetLevel(DateTime date, out int level)
         {
-            return _ratings.TryGetValue(DateKey(date), out level);
+            ActivityEntry entry;
+            if (_entries.TryGetValue(DateKey(date), out entry))
+            {
+                level = entry.Level;
+                return true;
+            }
+            level = 0;
+            return false;
+        }
+
+        public bool TryGetEntry(DateTime date, out ActivityEntry entry)
+        {
+            ActivityEntry found;
+            if (_entries.TryGetValue(DateKey(date), out found))
+            {
+                entry = found.Clone();
+                return true;
+            }
+            entry = null;
+            return false;
+        }
+
+        public Dictionary<string, ActivityEntry> GetEntriesSnapshot()
+        {
+            var copy = new Dictionary<string, ActivityEntry>(_entries.Count, StringComparer.Ordinal);
+            foreach (var kv in _entries)
+            {
+                copy[kv.Key] = kv.Value.Clone();
+            }
+            return copy;
         }
 
         public bool HasToday(DateTime now)
         {
-            return _ratings.ContainsKey(DateKey(now));
+            return _entries.ContainsKey(DateKey(now));
         }
 
         public void SetLevel(DateTime date, int? level)
@@ -400,15 +740,70 @@ namespace YearGridWidget
             string key = DateKey(date);
             if (level.HasValue)
             {
-                _ratings[key] = Math.Max(LevelRest, Math.Min(LevelPeak, level.Value));
+                ActivityEntry existing;
+                string keepNote = _entries.TryGetValue(key, out existing) ? existing.Note : null;
+                Dictionary<string, object> keepExtras = existing != null ? existing.ExtraFields : null;
+                _entries[key] = new ActivityEntry
+                {
+                    Level = ClampLevel(level.Value),
+                    Note = keepNote,
+                    ExtraFields = keepExtras
+                };
             }
             else
             {
-                _ratings.Remove(key);
-                _notes.Remove(key);
+                _entries.Remove(key);
             }
             Version++;
             Save();
+        }
+
+        public void SetEntry(DateTime date, int? level, string note)
+        {
+            string key = DateKey(date);
+            if (!level.HasValue)
+            {
+                _entries.Remove(key);
+            }
+            else
+            {
+                ActivityEntry existing;
+                Dictionary<string, object> keepExtras = _entries.TryGetValue(key, out existing) ? existing.ExtraFields : null;
+                string cleanedNote = string.IsNullOrEmpty(note) ? null : note.Replace("\r\n", "\n");
+                if (cleanedNote != null && cleanedNote.Trim().Length == 0) cleanedNote = null;
+                _entries[key] = new ActivityEntry
+                {
+                    Level = ClampLevel(level.Value),
+                    Note = cleanedNote,
+                    ExtraFields = keepExtras
+                };
+            }
+            Version++;
+            Save();
+        }
+
+        public void ReplaceEntriesAndSave(IDictionary<string, ActivityEntry> entries)
+        {
+            _entries.Clear();
+            if (entries != null)
+            {
+                foreach (var kv in entries)
+                {
+                    if (IsValidDateKey(kv.Key) && kv.Value != null)
+                    {
+                        var clone = kv.Value.Clone();
+                        clone.Level = ClampLevel(clone.Level);
+                        _entries[kv.Key] = clone;
+                    }
+                }
+            }
+            Version++;
+            Save();
+        }
+
+        private static int ClampLevel(int level)
+        {
+            return Math.Max(LevelRest, Math.Min(LevelPeak, level));
         }
 
         public void SetNudge(bool enabled)
@@ -423,15 +818,17 @@ namespace YearGridWidget
             {
                 var sb = new StringBuilder();
                 sb.AppendLine("nudge=" + (NudgeEnabled ? "1" : "0"));
+                sb.AppendLine("reminderTimes=" + (string.IsNullOrWhiteSpace(ReminderTimes) ? "21:30" : ReminderTimes.Trim()));
+                sb.AppendLine("snoozeMinutes=" + Math.Max(5, Math.Min(240, SnoozeMinutes)).ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("maxSnoozes=" + Math.Max(0, Math.Min(10, MaxSnoozes)).ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("toastActionsEnabled=" + (ToastActionsEnabled ? "1" : "0"));
+                sb.AppendLine("showTodayProgressWhenRated=" + (ShowTodayProgressWhenRated ? "1" : "0"));
                 sb.AppendLine("autoBackup=" + (AutoBackupEnabled ? "1" : "0"));
                 sb.AppendLine("backupFolder=" + (BackupFolder ?? ""));
                 sb.AppendLine("gitBackupDir=" + (GitBackupDir ?? ""));
                 sb.AppendLine("lastBackupUtc=" + (LastBackupUtc ?? ""));
                 sb.AppendLine("lastBackupStatus=" + (LastBackupStatus ?? "Never").Replace("\r", " ").Replace("\n", " "));
-                string tmp = _prefsPath + ".tmp";
-                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-                if (File.Exists(_prefsPath)) File.Delete(_prefsPath);
-                File.Move(tmp, _prefsPath);
+                WriteTextAtomic(_prefsPath, sb.ToString());
             }
             catch { }
         }
@@ -446,27 +843,153 @@ namespace YearGridWidget
             if (!File.Exists(_path)) Save();
         }
 
-        public static bool ValidateJsonFile(string path, out int entryCount, out string error)
+        public List<int> GetAvailableYears(int currentYear)
         {
-            entryCount = 0;
+            var set = new SortedSet<int>();
+            set.Add(currentYear);
+            foreach (string key in _entries.Keys)
+            {
+                DateTime dt;
+                if (TryParseDateKey(key, out dt))
+                {
+                    set.Add(dt.Year);
+                }
+            }
+            return new List<int>(set);
+        }
+
+        private static JavaScriptSerializer CreateSerializer()
+        {
+            var ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = int.MaxValue;
+            return ser;
+        }
+
+        private static bool TryConvertToInt(object raw, out int value)
+        {
+            value = 0;
+            if (raw == null) return false;
+            if (raw is int) { value = (int)raw; return true; }
+            if (raw is long) { value = (int)(long)raw; return true; }
+            if (raw is short) { value = (short)raw; return true; }
+            if (raw is byte) { value = (byte)raw; return true; }
+            if (raw is decimal)
+            {
+                decimal d = (decimal)raw;
+                if (d == Math.Truncate(d)) { value = (int)d; return true; }
+                return false;
+            }
+            if (raw is double)
+            {
+                double d = (double)raw;
+                if (!double.IsNaN(d) && !double.IsInfinity(d) && d == Math.Truncate(d))
+                {
+                    value = (int)d;
+                    return true;
+                }
+                return false;
+            }
+            if (raw is string)
+            {
+                return int.TryParse((string)raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+            }
+            return false;
+        }
+
+        public static bool ParseJsonText(
+            string json,
+            out Dictionary<string, ActivityEntry> entries,
+            out Dictionary<string, object> extraTopLevel,
+            out string error)
+        {
+            entries = new Dictionary<string, ActivityEntry>(StringComparer.Ordinal);
+            extraTopLevel = new Dictionary<string, object>(StringComparer.Ordinal);
             error = null;
+
+            if (json == null)
+            {
+                error = "JSON content is empty.";
+                return false;
+            }
+            string trimmed = json.Trim();
+            if (trimmed.Length == 0 || trimmed[0] != '{' || trimmed[trimmed.Length - 1] != '}')
+            {
+                error = "File is not a valid JSON object.";
+                return false;
+            }
+
             try
             {
-                if (!File.Exists(path)) { error = "File not found."; return false; }
-                string json = File.ReadAllText(path, Encoding.UTF8).Trim();
-                if (json.Length == 0 || !json.StartsWith("{") || !json.EndsWith("}"))
+                var ser = CreateSerializer();
+                object rootObj = ser.DeserializeObject(trimmed);
+                var dict = rootObj as Dictionary<string, object>;
+                if (dict == null)
                 {
-                    error = "File is not a valid JSON object.";
+                    error = "Root JSON value must be an object.";
                     return false;
                 }
-                var dates = new HashSet<string>(StringComparer.Ordinal);
-                foreach (Match m in Regex.Matches(json, "\"(\\d{4}-\\d{2}-\\d{2})\"\\s*:\\s*\\{[^}]*\"level\"\\s*:\\s*(-?\\d+)[^}]*\\}"))
-                    dates.Add(m.Groups[1].Value);
-                foreach (Match m in Regex.Matches(json, "\"(\\d{4}-\\d{2}-\\d{2})\"\\s*:\\s*(-?\\d+)"))
-                    dates.Add(m.Groups[1].Value);
-                entryCount = dates.Count;
-                string inner = json.Substring(1, json.Length - 2).Trim();
-                if (inner.Length > 0 && entryCount == 0)
+
+                foreach (var kv in dict)
+                {
+                    string key = kv.Key;
+                    if (!IsValidDateKey(key))
+                    {
+                        extraTopLevel[key] = kv.Value;
+                        continue;
+                    }
+
+                    int intVal;
+                    if (TryConvertToInt(kv.Value, out intVal))
+                    {
+                        entries[key] = new ActivityEntry { Level = ClampLevel(intVal) };
+                        continue;
+                    }
+
+                    var obj = kv.Value as Dictionary<string, object>;
+                    if (obj != null)
+                    {
+                        bool hasLevel = false;
+                        int lvl = 0;
+                        string note = null;
+                        Dictionary<string, object> extras = null;
+
+                        foreach (var prop in obj)
+                        {
+                            if (string.Equals(prop.Key, "level", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (TryConvertToInt(prop.Value, out lvl)) hasLevel = true;
+                            }
+                            else if (string.Equals(prop.Key, "note", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (prop.Value != null) note = prop.Value.ToString();
+                            }
+                            else
+                            {
+                                if (extras == null) extras = new Dictionary<string, object>(StringComparer.Ordinal);
+                                extras[prop.Key] = prop.Value;
+                            }
+                        }
+
+                        if (!hasLevel)
+                        {
+                            error = "Entry for " + key + " is missing a valid integer 'level'.";
+                            return false;
+                        }
+
+                        entries[key] = new ActivityEntry
+                        {
+                            Level = ClampLevel(lvl),
+                            Note = string.IsNullOrEmpty(note) ? null : note,
+                            ExtraFields = extras
+                        };
+                        continue;
+                    }
+
+                    error = "Entry for " + key + " must be an integer or an object with 'level'.";
+                    return false;
+                }
+
+                if (dict.Count > 0 && entries.Count == 0 && extraTopLevel.Count == dict.Count)
                 {
                     error = "No valid YYYY-MM-DD rating entries found.";
                     return false;
@@ -480,6 +1003,175 @@ namespace YearGridWidget
             }
         }
 
+        public static bool ParseJsonFile(
+            string path,
+            out Dictionary<string, ActivityEntry> entries,
+            out Dictionary<string, object> extraTopLevel,
+            out string error)
+        {
+            entries = new Dictionary<string, ActivityEntry>(StringComparer.Ordinal);
+            extraTopLevel = new Dictionary<string, object>(StringComparer.Ordinal);
+            error = null;
+            try
+            {
+                if (!File.Exists(path)) { error = "File not found."; return false; }
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                return ParseJsonText(json, out entries, out extraTopLevel, out error);
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool ValidateJsonFile(string path, out int entryCount, out string error)
+        {
+            Dictionary<string, ActivityEntry> entries;
+            Dictionary<string, object> extras;
+            bool ok = ParseJsonFile(path, out entries, out extras, out error);
+            entryCount = ok ? entries.Count : 0;
+            return ok;
+        }
+
+        public static string SerializeJson(IDictionary<string, ActivityEntry> entries, IDictionary<string, object> extraTopLevel)
+        {
+            var ser = CreateSerializer();
+            var topKeys = new List<string>();
+            if (extraTopLevel != null)
+            {
+                foreach (string k in extraTopLevel.Keys) topKeys.Add(k);
+                topKeys.Sort(StringComparer.Ordinal);
+            }
+            var dateKeys = new List<string>();
+            if (entries != null)
+            {
+                foreach (string k in entries.Keys) dateKeys.Add(k);
+                dateKeys.Sort(StringComparer.Ordinal);
+            }
+
+            int total = topKeys.Count + dateKeys.Count;
+            int idx = 0;
+            var sb = new StringBuilder();
+            sb.AppendLine("{");
+
+            for (int i = 0; i < topKeys.Count; i++)
+            {
+                string k = topKeys[i];
+                idx++;
+                string comma = idx < total ? "," : "";
+                sb.Append("  ").Append(EscapeJsonString(k)).Append(": ");
+                sb.Append(SerializeAnyValue(extraTopLevel[k], ser));
+                sb.Append(comma).Append("\r\n");
+            }
+
+            for (int i = 0; i < dateKeys.Count; i++)
+            {
+                string k = dateKeys[i];
+                ActivityEntry e = entries[k];
+                idx++;
+                string comma = idx < total ? "," : "";
+                bool hasNote = !string.IsNullOrEmpty(e.Note);
+                bool hasExtras = e.ExtraFields != null && e.ExtraFields.Count > 0;
+
+                sb.Append("  ").Append(EscapeJsonString(k)).Append(": ");
+                if (!hasNote && !hasExtras)
+                {
+                    sb.Append(e.Level.ToString(CultureInfo.InvariantCulture));
+                }
+                else
+                {
+                    sb.Append("{ \"level\": ").Append(e.Level.ToString(CultureInfo.InvariantCulture));
+                    if (hasNote)
+                    {
+                        sb.Append(", \"note\": ").Append(EscapeJsonString(e.Note));
+                    }
+                    if (hasExtras)
+                    {
+                        var exKeys = new List<string>(e.ExtraFields.Keys);
+                        exKeys.Sort(StringComparer.Ordinal);
+                        for (int j = 0; j < exKeys.Count; j++)
+                        {
+                            string ek = exKeys[j];
+                            sb.Append(", ").Append(EscapeJsonString(ek)).Append(": ");
+                            sb.Append(SerializeAnyValue(e.ExtraFields[ek], ser));
+                        }
+                    }
+                    sb.Append(" }");
+                }
+                sb.Append(comma).Append("\r\n");
+            }
+
+            sb.AppendLine("}");
+            return sb.ToString();
+        }
+
+        private static string SerializeAnyValue(object val, JavaScriptSerializer ser)
+        {
+            if (val == null) return "null";
+            var s = val as string;
+            if (s != null) return EscapeJsonString(s);
+            return ser.Serialize(val);
+        }
+
+        public static string EscapeJsonString(string s)
+        {
+            if (s == null) return "null";
+            var sb = new StringBuilder(s.Length + 2);
+            sb.Append('"');
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                switch (ch)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (ch < 0x20)
+                        {
+                            sb.AppendFormat(CultureInfo.InvariantCulture, "\\u{0:x4}", (int)ch);
+                        }
+                        else
+                        {
+                            sb.Append(ch);
+                        }
+                        break;
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private static void WriteTextAtomic(string path, string content)
+        {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, content, new UTF8Encoding(false));
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Replace(tmp, path, null, true);
+                    return;
+                }
+            }
+            catch { }
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(tmp, path);
+        }
+
+        public static void SaveEntriesToFile(string path, IDictionary<string, ActivityEntry> entries, IDictionary<string, object> extraTopLevel)
+        {
+            string json = SerializeJson(entries, extraTopLevel);
+            WriteTextAtomic(path, json);
+        }
+
         public int ComputeStreak(DateTime today)
         {
             int streak = 0;
@@ -490,7 +1182,7 @@ namespace YearGridWidget
                 // Keep streak alive in the morning before today is rated
                 cursor = cursor.AddDays(-1);
             }
-            for (int i = 0; i < 400; i++)
+            for (int i = 0; i < 4000; i++)
             {
                 int lvl;
                 if (!TryGetLevel(cursor, out lvl)) break;
@@ -515,16 +1207,182 @@ namespace YearGridWidget
             string prefix = year.ToString(CultureInfo.InvariantCulture) + "-";
             int sum = 0;
             ratedWorkDays = 0;
-            foreach (var kv in _ratings)
+            foreach (var kv in _entries)
             {
                 if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                if (kv.Value >= LevelMissed)
+                if (kv.Value.Level >= LevelMissed)
                 {
-                    sum += kv.Value;
+                    sum += kv.Value.Level;
                     ratedWorkDays++;
                 }
             }
             return ratedWorkDays > 0 ? (double)sum / ratedWorkDays : 0.0;
+        }
+
+        private void ComputeLongestStreak(
+            DateTime? rangeStart,
+            DateTime? rangeEnd,
+            out int bestLen,
+            out DateTime bestStart,
+            out DateTime bestEnd)
+        {
+            bestLen = 0;
+            bestStart = DateTime.MinValue;
+            bestEnd = DateTime.MinValue;
+
+            var dates = new List<DateTime>();
+            foreach (var kv in _entries)
+            {
+                DateTime dt;
+                if (!TryParseDateKey(kv.Key, out dt)) continue;
+                if (rangeStart.HasValue && dt < rangeStart.Value) continue;
+                if (rangeEnd.HasValue && dt > rangeEnd.Value) continue;
+                dates.Add(dt);
+            }
+            if (dates.Count == 0) return;
+            dates.Sort();
+
+            int curLen = 0;
+            DateTime curStart = DateTime.MinValue;
+            DateTime curLastWork = DateTime.MinValue;
+            DateTime prevDate = DateTime.MinValue;
+            bool hasPrev = false;
+
+            for (int i = 0; i < dates.Count; i++)
+            {
+                DateTime dt = dates[i];
+                ActivityEntry e = _entries[DateKey(dt)];
+
+                // Gap of unlogged days breaks an active streak
+                if (hasPrev && (dt - prevDate).Days > 1)
+                {
+                    curLen = 0;
+                }
+
+                if (e.Level == LevelRest)
+                {
+                    // Rest preserves an active streak without incrementing work-day count
+                    prevDate = dt;
+                    hasPrev = true;
+                    continue;
+                }
+
+                if (e.Level >= LevelLow)
+                {
+                    if (curLen == 0) curStart = dt;
+                    curLen++;
+                    curLastWork = dt;
+                    if (curLen > bestLen)
+                    {
+                        bestLen = curLen;
+                        bestStart = curStart;
+                        bestEnd = curLastWork;
+                    }
+                }
+                else
+                {
+                    curLen = 0; // LevelMissed breaks streak
+                }
+
+                prevDate = dt;
+                hasPrev = true;
+            }
+        }
+
+        public YearStats GetYearStats(int year, DateTime today)
+        {
+            var stats = new YearStats { Year = year };
+            stats.CurrentStreak = ComputeStreak(today);
+
+            DateTime yearStart = new DateTime(year, 1, 1);
+            DateTime yearEnd = new DateTime(year, 12, 31);
+
+            int bestYear, bestAll;
+            DateTime bs, be, abs, abe;
+            ComputeLongestStreak(yearStart, yearEnd, out bestYear, out bs, out be);
+            ComputeLongestStreak(null, null, out bestAll, out abs, out abe);
+            stats.YearLongestStreak = bestYear;
+            stats.YearLongestStart = bs;
+            stats.YearLongestEnd = be;
+            stats.AllTimeLongestStreak = bestAll;
+
+            int workSum = 0;
+            int[] monthSum = new int[12];
+            int[] dowSum = new int[7];
+            var counts = new Dictionary<int, int>();
+
+            foreach (var kv in _entries)
+            {
+                DateTime dt;
+                if (!TryParseDateKey(kv.Key, out dt) || dt.Year != year) continue;
+                ActivityEntry e = kv.Value;
+
+                int c;
+                counts.TryGetValue(e.Level, out c);
+                counts[e.Level] = c + 1;
+
+                if (!string.IsNullOrWhiteSpace(e.Note)) stats.NotesCount++;
+
+                if (e.Level == LevelRest)
+                {
+                    stats.RestDays++;
+                }
+                else if (e.Level >= LevelMissed)
+                {
+                    stats.RatedWorkDays++;
+                    workSum += e.Level;
+
+                    int mi = dt.Month - 1;
+                    monthSum[mi] += e.Level;
+                    stats.MonthlyWorkCount[mi]++;
+
+                    int di = (int)dt.DayOfWeek;
+                    dowSum[di] += e.Level;
+                    stats.WeekdayWorkCount[di]++;
+                }
+            }
+
+            foreach (var kv in counts) stats.SetLevelCount(kv.Key, kv.Value);
+            stats.Average = stats.RatedWorkDays > 0 ? (double)workSum / stats.RatedWorkDays : 0.0;
+
+            for (int m = 0; m < 12; m++)
+            {
+                stats.MonthlyAvg[m] = stats.MonthlyWorkCount[m] > 0
+                    ? (double)monthSum[m] / stats.MonthlyWorkCount[m]
+                    : 0.0;
+            }
+
+            int weekdaysWithData = 0;
+            int bestDow = -1, worstDow = -1;
+            double bestAvg = -1.0, worstAvg = 999.0;
+            for (int d = 0; d < 7; d++)
+            {
+                if (stats.WeekdayWorkCount[d] > 0)
+                {
+                    double avg = (double)dowSum[d] / stats.WeekdayWorkCount[d];
+                    stats.WeekdayAvg[d] = avg;
+                    weekdaysWithData++;
+                    if (avg > bestAvg) { bestAvg = avg; bestDow = d; }
+                    if (avg < worstAvg) { worstAvg = avg; worstDow = d; }
+                }
+            }
+            if (weekdaysWithData >= 2)
+            {
+                stats.StrongestWeekday = bestDow;
+                stats.WeakestWeekday = worstDow;
+            }
+
+            // Count past unlogged days in this year (excluding today and future dates)
+            DateTime limit = year < today.Year ? yearEnd : (year == today.Year ? today.Date.AddDays(-1) : yearStart.AddDays(-1));
+            for (DateTime d = yearStart; d <= limit; d = d.AddDays(1))
+            {
+                if (!_entries.ContainsKey(DateKey(d)))
+                {
+                    stats.UnloggedPastDays++;
+                }
+            }
+
+            return stats;
         }
 
         public bool ReloadIfChanged()
@@ -532,8 +1390,8 @@ namespace YearGridWidget
             try
             {
                 if (!File.Exists(_path)) return false;
-                DateTime wt = File.GetLastWriteTimeUtc(_path);
-                if (wt > _lastWriteUtc)
+                var fi = new FileInfo(_path);
+                if (fi.LastWriteTimeUtc != _lastWriteUtc || fi.Length != _lastFileLength)
                 {
                     Load();
                     return true;
@@ -555,6 +1413,22 @@ namespace YearGridWidget
                     string k = raw.Substring(0, idx).Trim();
                     string v = raw.Substring(idx + 1).Trim();
                     if (string.Equals(k, "nudge", StringComparison.OrdinalIgnoreCase)) NudgeEnabled = v != "0";
+                    else if (string.Equals(k, "reminderTimes", StringComparison.OrdinalIgnoreCase) && v.Length > 0)
+                        ReminderTimes = ReminderScheduler.FormatTimes(ReminderScheduler.ParseTimes(v));
+                    else if (string.Equals(k, "snoozeMinutes", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int sm;
+                        if (int.TryParse(v, out sm)) SnoozeMinutes = Math.Max(5, Math.Min(240, sm));
+                    }
+                    else if (string.Equals(k, "maxSnoozes", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int ms;
+                        if (int.TryParse(v, out ms)) MaxSnoozes = Math.Max(0, Math.Min(10, ms));
+                    }
+                    else if (string.Equals(k, "toastActionsEnabled", StringComparison.OrdinalIgnoreCase))
+                        ToastActionsEnabled = v != "0";
+                    else if (string.Equals(k, "showTodayProgressWhenRated", StringComparison.OrdinalIgnoreCase))
+                        ShowTodayProgressWhenRated = v != "0";
                     else if (string.Equals(k, "autoBackup", StringComparison.OrdinalIgnoreCase)) AutoBackupEnabled = v != "0";
                     else if (string.Equals(k, "backupFolder", StringComparison.OrdinalIgnoreCase)) BackupFolder = v;
                     else if (string.Equals(k, "gitBackupDir", StringComparison.OrdinalIgnoreCase)) GitBackupDir = v;
@@ -567,41 +1441,29 @@ namespace YearGridWidget
 
         private void Load()
         {
-            _ratings.Clear();
-            _notes.Clear();
             try
             {
-                if (!File.Exists(_path)) { _lastWriteUtc = DateTime.MinValue; return; }
-                string json = File.ReadAllText(_path, Encoding.UTF8);
-                _lastWriteUtc = File.GetLastWriteTimeUtc(_path);
-
-                // Match "YYYY-MM-DD": 3  OR  "YYYY-MM-DD": { "level": 3, "note": "..." }
-                var objMatches = Regex.Matches(json, "\"(\\d{4}-\\d{2}-\\d{2})\"\\s*:\\s*\\{([^}]*)\\}");
-                foreach (Match m in objMatches)
+                if (!File.Exists(_path))
                 {
-                    string date = m.Groups[1].Value;
-                    string body = m.Groups[2].Value;
-                    var lm = Regex.Match(body, "\"level\"\\s*:\\s*(-?\\d+)");
-                    if (lm.Success)
-                    {
-                        int lvl;
-                        if (int.TryParse(lm.Groups[1].Value, out lvl))
-                            _ratings[date] = Math.Max(LevelRest, Math.Min(LevelPeak, lvl));
-                    }
-                    var nm = Regex.Match(body, "\"note\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
-                    if (nm.Success)
-                        _notes[date] = nm.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\");
+                    _entries.Clear();
+                    _extraTopLevel.Clear();
+                    _lastWriteUtc = DateTime.MinValue;
+                    _lastFileLength = -1;
+                    return;
                 }
-
-                var intMatches = Regex.Matches(json, "\"(\\d{4}-\\d{2}-\\d{2})\"\\s*:\\s*(-?\\d+)");
-                foreach (Match m in intMatches)
+                var fi = new FileInfo(_path);
+                Dictionary<string, ActivityEntry> parsed;
+                Dictionary<string, object> extras;
+                string err;
+                if (ParseJsonFile(_path, out parsed, out extras, out err))
                 {
-                    string date = m.Groups[1].Value;
-                    int lvl;
-                    if (int.TryParse(m.Groups[2].Value, out lvl) && !_ratings.ContainsKey(date))
-                        _ratings[date] = Math.Max(LevelRest, Math.Min(LevelPeak, lvl));
+                    _entries.Clear();
+                    foreach (var kv in parsed) _entries[kv.Key] = kv.Value;
+                    _extraTopLevel = extras;
+                    _lastWriteUtc = fi.LastWriteTimeUtc;
+                    _lastFileLength = fi.Length;
+                    Version++;
                 }
-                Version++;
             }
             catch { }
         }
@@ -610,38 +1472,25 @@ namespace YearGridWidget
         {
             try
             {
-                var keys = new List<string>(_ratings.Keys);
-                keys.Sort(StringComparer.Ordinal);
-                var sb = new StringBuilder();
-                sb.AppendLine("{");
-                for (int i = 0; i < keys.Count; i++)
-                {
-                    string k = keys[i];
-                    int v = _ratings[k];
-                    string comma = i < keys.Count - 1 ? "," : "";
-                    string note;
-                    if (_notes.TryGetValue(k, out note) && !string.IsNullOrEmpty(note))
-                    {
-                        string esc = note.Replace("\\", "\\\\").Replace("\"", "\\\"");
-                        sb.AppendFormat(CultureInfo.InvariantCulture, "  \"{0}\": {{ \"level\": {1}, \"note\": \"{2}\" }}{3}\r\n", k, v, esc, comma);
-                    }
-                    else
-                    {
-                        sb.AppendFormat(CultureInfo.InvariantCulture, "  \"{0}\": {1}{2}\r\n", k, v, comma);
-                    }
-                }
-                sb.AppendLine("}");
-
-                string dir = Path.GetDirectoryName(_path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                string tmp = _path + ".tmp";
-                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-                if (File.Exists(_path)) File.Delete(_path);
-                File.Move(tmp, _path);
-                _lastWriteUtc = File.GetLastWriteTimeUtc(_path);
+                SaveEntriesToFile(_path, _entries, _extraTopLevel);
+                var fi = new FileInfo(_path);
+                _lastWriteUtc = fi.LastWriteTimeUtc;
+                _lastFileLength = fi.Length;
             }
             catch { }
         }
+    }
+
+    sealed class BackupResult
+    {
+        public bool Success { get; set; }
+        public string Summary { get; set; }
+        public string Error { get; set; }
+        public int AutoMergedIncomingCount { get; set; }
+        public bool LocalUpdated { get; set; }
+        public bool HasMergeConflicts { get; set; }
+        public string ConflictSourceLabel { get; set; }
+        public MergePlan ConflictPlan { get; set; }
     }
 
     static class BackupManager
@@ -691,6 +1540,15 @@ namespace YearGridWidget
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
             string tmp = dst + ".tmp";
             File.Copy(src, tmp, true);
+            try
+            {
+                if (File.Exists(dst))
+                {
+                    File.Replace(tmp, dst, null, true);
+                    return;
+                }
+            }
+            catch { }
             if (File.Exists(dst)) File.Delete(dst);
             File.Move(tmp, dst);
         }
@@ -705,16 +1563,281 @@ namespace YearGridWidget
             return dst;
         }
 
-        public static bool RunBackup(string activityPath, string backupFolder, string gitBackupDir, bool allowGit, out string summary, out string error)
+        private static bool SyncWithGitRepo(
+            string activityPath,
+            string appDir,
+            string gitBackupDir,
+            bool skipRemoteCheck,
+            out string statusLabel,
+            out int mergedCount,
+            out bool localUpdated,
+            out MergePlan conflictPlan,
+            out string error)
         {
+            statusLabel = "";
+            mergedCount = 0;
+            localUpdated = false;
+            conflictPlan = null;
+            error = "";
+
+            if (!Directory.Exists(Path.Combine(gitBackupDir, ".git")))
+            {
+                error = "GitHub folder is not a git repo.";
+                return false;
+            }
+
+            Dictionary<string, ActivityEntry> localEntries;
+            Dictionary<string, object> localExtras;
+            string parseErr;
+            if (!ActivityStore.ParseJsonFile(activityPath, out localEntries, out localExtras, out parseErr))
+            {
+                error = "Local activity.json invalid: " + parseErr;
+                return false;
+            }
+
+            string repoActPath = Path.Combine(gitBackupDir, "activity.json");
+            string o, e;
+            bool hasRemote = RunGit(gitBackupDir, "remote", 10000, out o, out e) && !string.IsNullOrWhiteSpace(o);
+            bool hasUpstream = false;
+
+            if (hasRemote && !skipRemoteCheck)
+            {
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    // Capture base snapshot (last commit synced by this device) for 3-way merge
+                    Dictionary<string, ActivityEntry> baseEntries = null;
+                    string baseJson, baseErr;
+                    if (RunGit(gitBackupDir, "show HEAD:activity.json", 10000, out baseJson, out baseErr))
+                    {
+                        Dictionary<string, ActivityEntry> bParsed;
+                        Dictionary<string, object> bExtras;
+                        string bParseErr;
+                        if (ActivityStore.ParseJsonText(baseJson, out bParsed, out bExtras, out bParseErr))
+                        {
+                            baseEntries = bParsed;
+                        }
+                    }
+
+                    if (!RunGit(gitBackupDir, "fetch", 20000, out o, out e))
+                    {
+                        error = "git fetch: " + (string.IsNullOrEmpty(e) ? o : e);
+                        return false;
+                    }
+
+                    hasUpstream = RunGit(gitBackupDir, "rev-parse --abbrev-ref @{u}", 10000, out o, out e) && !string.IsNullOrWhiteSpace(o);
+                    if (hasUpstream)
+                    {
+                        string behindStr;
+                        RunGit(gitBackupDir, "rev-list --count HEAD..@{u}", 10000, out behindStr, out e);
+                        int behind = 0;
+                        int.TryParse((behindStr ?? "").Trim(), out behind);
+
+                        if (behind > 0)
+                        {
+                            // First compare local vs remote via 3-way merge before rebasing
+                            // (avoids unnecessary conflict failures when each PC edited different dates)
+                            string remoteJson, remErr;
+                            if (RunGit(gitBackupDir, "show @{u}:activity.json", 15000, out remoteJson, out remErr))
+                            {
+                                Dictionary<string, ActivityEntry> remoteEntries;
+                                Dictionary<string, object> remoteExtras;
+                                string rErr;
+                                if (ActivityStore.ParseJsonText(remoteJson, out remoteEntries, out remoteExtras, out rErr))
+                                {
+                                    MergePlan prePlan = baseEntries != null
+                                        ? ActivityMerge.ComputeThreeWay(baseEntries, localEntries, remoteEntries)
+                                        : ActivityMerge.Compute(localEntries, remoteEntries);
+                                    if (prePlan.Conflicts.Count > 0)
+                                    {
+                                        conflictPlan = prePlan;
+                                        error = prePlan.Conflicts.Count + " conflicting day(s) with remote GitHub repo.";
+                                        return false;
+                                    }
+
+                                    // Safe rebase onto upstream; abort cleanly if any non-activity conflict occurs
+                                    if (!RunGit(gitBackupDir, "pull --rebase --autostash", 30000, out o, out e))
+                                    {
+                                        string dummyO, dummyE;
+                                        RunGit(gitBackupDir, "rebase --abort", 10000, out dummyO, out dummyE);
+                                        error = "git pull --rebase failed: " + (string.IsNullOrEmpty(e) ? o : e);
+                                        return false;
+                                    }
+
+                                    if (prePlan.OnlyIncoming.Count > 0 || prePlan.OnlyLocal.Count > 0 || prePlan.IdenticalCount > 0)
+                                    {
+                                        var merged = ActivityMerge.Apply(prePlan, null);
+                                        if (prePlan.OnlyIncoming.Count > 0)
+                                        {
+                                            SaveSafetyBackup(activityPath, appDir);
+                                            ActivityStore.SaveEntriesToFile(activityPath, merged, localExtras);
+                                            mergedCount += prePlan.OnlyIncoming.Count;
+                                            localUpdated = true;
+                                        }
+                                        localEntries = merged;
+                                    }
+                                }
+                                else
+                                {
+                                    if (!RunGit(gitBackupDir, "pull --rebase --autostash", 30000, out o, out e))
+                                    {
+                                        string dummyO, dummyE;
+                                        RunGit(gitBackupDir, "rebase --abort", 10000, out dummyO, out dummyE);
+                                        error = "git pull --rebase failed: " + (string.IsNullOrEmpty(e) ? o : e);
+                                        return false;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                if (!RunGit(gitBackupDir, "pull --rebase --autostash", 30000, out o, out e))
+                                {
+                                    string dummyO, dummyE;
+                                    RunGit(gitBackupDir, "rebase --abort", 10000, out dummyO, out dummyE);
+                                    error = "git pull --rebase failed: " + (string.IsNullOrEmpty(e) ? o : e);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+
+                    // Write merged/current local state into repo and commit if changed
+                    ActivityStore.SaveEntriesToFile(repoActPath, localEntries, localExtras);
+                    if (!RunGit(gitBackupDir, "add activity.json", 15000, out o, out e))
+                    {
+                        error = "git add: " + e;
+                        return false;
+                    }
+                    RunGit(gitBackupDir, "status --porcelain -- activity.json", 10000, out o, out e);
+                    bool committed = false;
+                    if (!string.IsNullOrWhiteSpace(o))
+                    {
+                        string msg = "Backup activity " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                        if (!RunGit(gitBackupDir, "commit -m \"" + msg + "\"", 15000, out o, out e))
+                        {
+                            error = "git commit: " + (string.IsNullOrEmpty(e) ? o : e);
+                            return false;
+                        }
+                        committed = true;
+                    }
+
+                    bool ahead = true;
+                    if (hasUpstream)
+                    {
+                        string aheadStr;
+                        RunGit(gitBackupDir, "rev-list --count @{u}..HEAD", 10000, out aheadStr, out e);
+                        int aheadCount = 0;
+                        int.TryParse((aheadStr ?? "").Trim(), out aheadCount);
+                        ahead = aheadCount > 0;
+                    }
+
+                    if (!committed && !ahead)
+                    {
+                        statusLabel = mergedCount > 0 ? "GitHub (+" + mergedCount + " synced)" : "GitHub (up to date)";
+                        return true;
+                    }
+
+                    if (RunGit(gitBackupDir, "push", 30000, out o, out e))
+                    {
+                        statusLabel = mergedCount > 0 ? "GitHub (+" + mergedCount + " synced)" : "GitHub";
+                        return true;
+                    }
+
+                    // Push rejected (likely simultaneous push from another PC): retry once via fetch + rebase
+                    if (attempt == 0 && (e.IndexOf("non-fast-forward", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                         e.IndexOf("fetch first", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                         e.IndexOf("rejected", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        continue;
+                    }
+
+                    error = "git push: " + (string.IsNullOrEmpty(e) ? o : e);
+                    return false;
+                }
+            }
+
+            // Fallback path (no remote or skipRemoteCheck after explicit conflict resolution)
+            if (hasRemote && skipRemoteCheck)
+            {
+                if (RunGit(gitBackupDir, "fetch", 20000, out o, out e))
+                {
+                    hasUpstream = RunGit(gitBackupDir, "rev-parse --abbrev-ref @{u}", 10000, out o, out e) && !string.IsNullOrWhiteSpace(o);
+                    if (hasUpstream)
+                    {
+                        string behindStr;
+                        RunGit(gitBackupDir, "rev-list --count HEAD..@{u}", 10000, out behindStr, out e);
+                        int behind = 0;
+                        int.TryParse((behindStr ?? "").Trim(), out behind);
+                        if (behind > 0)
+                        {
+                            // Integrate upstream cleanly before writing user's explicitly resolved activity.json
+                            if (!RunGit(gitBackupDir, "merge --no-edit -X ours @{u}", 20000, out o, out e))
+                            {
+                                string dummyO, dummyE;
+                                RunGit(gitBackupDir, "merge --abort", 10000, out dummyO, out dummyE);
+                                error = "git merge after conflict resolution failed: " + (string.IsNullOrEmpty(e) ? o : e);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            AtomicCopy(activityPath, repoActPath);
+            if (!RunGit(gitBackupDir, "add activity.json", 15000, out o, out e))
+            {
+                error = "git add: " + e;
+                return false;
+            }
+            RunGit(gitBackupDir, "status --porcelain -- activity.json", 10000, out o, out e);
+            if (string.IsNullOrWhiteSpace(o))
+            {
+                statusLabel = "GitHub (up to date)";
+                if (!hasRemote) return true;
+                if (hasUpstream)
+                {
+                    string aheadStr;
+                    RunGit(gitBackupDir, "rev-list --count @{u}..HEAD", 10000, out aheadStr, out e);
+                    int aheadCount = 0;
+                    int.TryParse((aheadStr ?? "").Trim(), out aheadCount);
+                    if (aheadCount == 0) return true;
+                }
+            }
+            else
+            {
+                string msg = "Backup activity " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                if (!RunGit(gitBackupDir, "commit -m \"" + msg + "\"", 15000, out o, out e))
+                {
+                    error = "git commit: " + (string.IsNullOrEmpty(e) ? o : e);
+                    return false;
+                }
+            }
+            if (hasRemote)
+            {
+                if (!RunGit(gitBackupDir, "push", 30000, out o, out e))
+                {
+                    error = "git push: " + (string.IsNullOrEmpty(e) ? o : e);
+                    return false;
+                }
+            }
+            statusLabel = hasRemote ? "GitHub" : "Git (local commit)";
+            return true;
+        }
+
+        public static BackupResult RunBackup(
+            string activityPath,
+            string appDir,
+            string backupFolder,
+            string gitBackupDir,
+            bool allowGit,
+            bool skipRemoteCheck)
+        {
+            var res = new BackupResult();
             var done = new List<string>();
             var errs = new List<string>();
 
             if (!File.Exists(activityPath))
             {
-                summary = "";
-                error = "No activity.json yet.";
-                return false;
+                res.Error = "No activity.json yet.";
+                return res;
             }
 
             if (!string.IsNullOrWhiteSpace(backupFolder))
@@ -722,11 +1845,42 @@ namespace YearGridWidget
                 try
                 {
                     if (!Directory.Exists(backupFolder)) Directory.CreateDirectory(backupFolder);
-                    AtomicCopy(activityPath, Path.Combine(backupFolder, "activity.json"));
+                    string cloudActPath = Path.Combine(backupFolder, "activity.json");
+
+                    // Safety check: if cloud folder already has another device's edits, merge instead of blindly overwriting
+                    if (!skipRemoteCheck && File.Exists(cloudActPath))
+                    {
+                        Dictionary<string, ActivityEntry> localEntries, cloudEntries;
+                        Dictionary<string, object> localExtras, cloudExtras;
+                        string lErr, cErr;
+                        if (ActivityStore.ParseJsonFile(activityPath, out localEntries, out localExtras, out lErr) &&
+                            ActivityStore.ParseJsonFile(cloudActPath, out cloudEntries, out cloudExtras, out cErr))
+                        {
+                            MergePlan plan = ActivityMerge.Compute(localEntries, cloudEntries);
+                            if (plan.Conflicts.Count > 0)
+                            {
+                                res.HasMergeConflicts = true;
+                                res.ConflictSourceLabel = "Cloud Folder";
+                                res.ConflictPlan = plan;
+                                res.Error = plan.Conflicts.Count + " conflicting day(s) with Cloud Folder.";
+                                return res;
+                            }
+                            if (plan.OnlyIncoming.Count > 0)
+                            {
+                                var merged = ActivityMerge.Apply(plan, null);
+                                SaveSafetyBackup(activityPath, appDir);
+                                ActivityStore.SaveEntriesToFile(activityPath, merged, localExtras);
+                                res.AutoMergedIncomingCount += plan.OnlyIncoming.Count;
+                                res.LocalUpdated = true;
+                            }
+                        }
+                    }
+
+                    AtomicCopy(activityPath, cloudActPath);
                     string snapDir = Path.Combine(backupFolder, "year-grid-snapshots");
                     if (!Directory.Exists(snapDir)) Directory.CreateDirectory(snapDir);
                     AtomicCopy(activityPath, Path.Combine(snapDir, "activity-" + DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture) + ".json"));
-                    done.Add("Cloud folder");
+                    done.Add(res.AutoMergedIncomingCount > 0 ? "Cloud folder (+" + res.AutoMergedIncomingCount + " synced)" : "Cloud folder");
                 }
                 catch (Exception ex)
                 {
@@ -738,43 +1892,28 @@ namespace YearGridWidget
             {
                 try
                 {
-                    if (!Directory.Exists(Path.Combine(gitBackupDir, ".git")))
+                    string gitLabel, gitErr;
+                    int gitMerged;
+                    bool gitLocalUpdated;
+                    MergePlan gitConflict;
+                    if (SyncWithGitRepo(activityPath, appDir, gitBackupDir, skipRemoteCheck, out gitLabel, out gitMerged, out gitLocalUpdated, out gitConflict, out gitErr))
                     {
-                        errs.Add("GitHub folder is not a git repo.");
+                        res.AutoMergedIncomingCount += gitMerged;
+                        if (gitLocalUpdated) res.LocalUpdated = true;
+                        done.Add(gitLabel);
+                    }
+                    else if (gitConflict != null)
+                    {
+                        res.HasMergeConflicts = true;
+                        res.ConflictSourceLabel = "GitHub backup repo";
+                        res.ConflictPlan = gitConflict;
+                        res.Error = gitErr;
+                        res.Summary = done.Count > 0 ? string.Join(" + ", done.ToArray()) : "";
+                        return res;
                     }
                     else
                     {
-                        string dst = Path.Combine(gitBackupDir, "activity.json");
-                        AtomicCopy(activityPath, dst);
-                        string o, e;
-                        if (!RunGit(gitBackupDir, "add activity.json", 15000, out o, out e))
-                        {
-                            errs.Add("git add: " + e);
-                        }
-                        else
-                        {
-                            RunGit(gitBackupDir, "status --porcelain -- activity.json", 10000, out o, out e);
-                            if (string.IsNullOrWhiteSpace(o))
-                            {
-                                done.Add("GitHub (up to date)");
-                            }
-                            else
-                            {
-                                string msg = "Backup activity " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-                                if (!RunGit(gitBackupDir, "commit -m \"" + msg + "\"", 15000, out o, out e))
-                                {
-                                    errs.Add("git commit: " + (string.IsNullOrEmpty(e) ? o : e));
-                                }
-                                else if (!RunGit(gitBackupDir, "push", 30000, out o, out e))
-                                {
-                                    errs.Add("git push: " + (string.IsNullOrEmpty(e) ? o : e));
-                                }
-                                else
-                                {
-                                    done.Add("GitHub");
-                                }
-                            }
-                        }
+                        errs.Add(gitErr);
                     }
                 }
                 catch (Exception ex)
@@ -783,9 +1922,10 @@ namespace YearGridWidget
                 }
             }
 
-            summary = done.Count > 0 ? string.Join(" + ", done.ToArray()) : "";
-            error = errs.Count > 0 ? string.Join("; ", errs.ToArray()) : "";
-            return errs.Count == 0 && done.Count > 0;
+            res.Summary = done.Count > 0 ? string.Join(" + ", done.ToArray()) : "";
+            res.Error = errs.Count > 0 ? string.Join("; ", errs.ToArray()) : "";
+            res.Success = errs.Count == 0 && done.Count > 0;
+            return res;
         }
     }
 
@@ -861,6 +2001,7 @@ namespace YearGridWidget
         private string _lastHourLabel = "";
         private readonly string[] _lastSubRight = { "", "", "" };
         private readonly int[] _lastSubFillPx = { -1, -1, -1 };
+        private bool _lastShowTodayProg = true;
         private ActivityStore _activity;
 
         // Layout metrics for dirty-rect invalidation
@@ -1157,13 +2298,15 @@ namespace YearGridWidget
         public bool Update(DateTime now, int width, int height, bool showSeconds)
         {
             int actVer = _activity != null ? _activity.Version : 0;
-            string key = string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd}|{1}x{2}|v{3}", now.Date, width, height, actVer);
+            bool showTodayProg = _activity == null || _activity.ShowTodayProgressWhenRated;
+            string key = string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd}|{1}x{2}|v{3}|tp{4}", now.Date, width, height, actVer, showTodayProg ? 1 : 0);
             bool rebuilt = false;
-            if (_cachedKey != key || _canvas == null || _lastActivityVersion != actVer)
+            if (_cachedKey != key || _canvas == null || _lastActivityVersion != actVer || _lastShowTodayProg != showTodayProg)
             {
                 BuildBaseLayer(now, width, height);
                 _cachedKey = key;
                 _lastActivityVersion = actVer;
+                _lastShowTodayProg = showTodayProg;
                 rebuilt = true;
             }
 
@@ -1531,10 +2674,40 @@ namespace YearGridWidget
 
                 using (var tPath = RoundedRect(_todayRect.X, _todayRect.Y, _todayRect.Width, _todayRect.Height, _cellRadius))
                 {
-                    if (isTodayRated)
+                    bool showLiveFill = _activity == null || _activity.ShowTodayProgressWhenRated;
+                    if (isTodayRated && !showLiveFill)
                     {
                         using (var rb = new SolidBrush(ColorForLevel(todayRated)))
                             _g.FillPath(rb, tPath);
+                    }
+                    else if (isTodayRated)
+                    {
+                        Color ratedCol = ColorForLevel(todayRated);
+                        Color unelapsedCol = todayRated == ActivityStore.LevelMissed
+                            ? _cMissedFill
+                            : BlendColor(_cEmptyFill, ratedCol, 0.36f);
+                        Color elapsedCol = todayRated == ActivityStore.LevelMissed
+                            ? BlendColor(_cMissedFill, ColorTranslator.FromHtml("#2d3642"), 0.8f)
+                            : ratedCol;
+
+                        using (var baseBrush = new SolidBrush(unelapsedCol))
+                            _g.FillPath(baseBrush, tPath);
+
+                        _g.SetClip(tPath);
+                        float fillH = _todayRect.Height * dayT;
+                        if (fillH > 0.5f)
+                        {
+                            float fillTop = _todayRect.Y + (_todayRect.Height - fillH);
+                            using (var progFill = new SolidBrush(elapsedCol))
+                                _g.FillRectangle(progFill, _todayRect.X, fillTop, _todayRect.Width, fillH + 1f);
+                            // Crisp waterline separator so both rating color and elapsed day progress read instantly
+                            if (dayT > 0.02f && dayT < 0.98f)
+                            {
+                                using (var wlPen = new Pen(Color.FromArgb(todayRated == ActivityStore.LevelMissed ? 85 : 155, 240, 246, 252), Math.Max(1f, 1.0f * s)))
+                                    _g.DrawLine(wlPen, _todayRect.X, fillTop, _todayRect.X + _todayRect.Width, fillTop);
+                            }
+                        }
+                        _g.ResetClip();
                     }
                     else
                     {
@@ -1674,18 +2847,29 @@ namespace YearGridWidget
 
     sealed class DesktopWidgetForm : Form
     {
+        private const int HotkeyIdQuickRate = 0x5947;
+
         private readonly YearGridRenderer _renderer;
         private readonly ActivityStore _activity;
+        private readonly ReminderScheduler _reminders = new ReminderScheduler();
+        private readonly ToastHelper _toast = new ToastHelper();
         private readonly System.Windows.Forms.Timer _timer;
         private readonly NotifyIcon _tray;
         private readonly ContextMenuStrip _menu;
         private readonly ToolStripMenuItem _miStatus;
+        private readonly ToolStripMenuItem _miQuickRate;
+        private readonly ToolStripMenuItem _miCalendar;
+        private readonly ToolStripMenuItem _miStats;
         private readonly ToolStripMenuItem _miToday;
         private readonly ToolStripMenuItem _miYesterday;
         private readonly ToolStripMenuItem _miLast7;
-        private readonly ToolStripMenuItem _miNudge;
+        private readonly ToolStripMenuItem _miTodayLiveFill;
+        private readonly ToolStripMenuItem _miReminders;
+        private readonly ToolStripMenuItem _miRemindersEnabled;
+        private readonly ToolStripMenuItem _miSnooze;
         private readonly ToolStripMenuItem _miBackup;
         private readonly ToolStripMenuItem _miBackupStatus;
+        private readonly ToolStripMenuItem _miResolveConflict;
         private readonly ToolStripMenuItem _miAutoBackup;
         private readonly ToolStripMenuItem _miAuto;
         private readonly ToolStripMenuItem _miLive;
@@ -1703,11 +2887,18 @@ namespace YearGridWidget
         private bool _suspended = false;
         private bool _attached = false;
         private bool _backupBusy = false;
+        private bool _hotkeyRegistered = false;
         private int _lastMinute = -1;
         private bool? _iconRatedState = null;
-        private string _lastNudgeDate = "";
         private Size _screenSize = Size.Empty;
         private Icon _trayIcon;
+        private MergePlan _pendingConflictPlan;
+        private string _pendingConflictSource;
+
+        private QuickRateForm _quickRateForm;
+        private CalendarForm _calendarForm;
+        private StatsForm _statsForm;
+        private RemindersForm _remindersForm;
 
         public DesktopWidgetForm(bool allowAttach)
         {
@@ -1727,39 +2918,64 @@ namespace YearGridWidget
                 Path.Combine(_appDir, "settings.ini"));
             _renderer = new YearGridRenderer();
             _renderer.SetActivityStore(_activity);
+            _toast.ActionActivated += OnToastActionActivated;
 
             // Tray context menu
             _menu = new ContextMenuStrip();
             _miStatus = new ToolStripMenuItem("Year Grid Widget") { Enabled = false };
+            _miQuickRate = new ToolStripMenuItem("Quick Rate && Note… (Win+Alt+Y)", null, (s, e) => OpenQuickRate(DateTime.Now.Date));
+            _miCalendar = new ToolStripMenuItem("Calendar && History…", null, (s, e) => OpenCalendar());
+            _miStats = new ToolStripMenuItem("Stats && Year in Review…", null, (s, e) => OpenStats(DateTime.Now.Year));
             _miToday = new ToolStripMenuItem("Today");
             _miYesterday = new ToolStripMenuItem("Yesterday");
             _miLast7 = new ToolStripMenuItem("Last 7 Days");
-            _miNudge = new ToolStripMenuItem("Evening Nudge (21:30)", null, (s, e) =>
+            _miTodayLiveFill = new ToolStripMenuItem("Live Fill on Rated Today", null, (s, e) =>
+            {
+                _activity.ShowTodayProgressWhenRated = !_activity.ShowTodayProgressWhenRated;
+                _activity.SavePrefs();
+                UpdateMenuChecks();
+                RenderAndInvalidate(true);
+            });
+
+            // Reminders submenu
+            _miReminders = new ToolStripMenuItem("Reminders");
+            _miRemindersEnabled = new ToolStripMenuItem("Enabled", null, (s, e) =>
             {
                 _activity.SetNudge(!_activity.NudgeEnabled);
                 UpdateMenuChecks();
             });
+            _miSnooze = new ToolStripMenuItem("Snooze Reminder", null, (s, e) => SnoozeReminder(true));
+            var miConfigReminders = new ToolStripMenuItem("Configure Reminders…", null, (s, e) => OpenReminders());
+            var miTestReminder = new ToolStripMenuItem("Send Test Notification", null, (s, e) => SendReminderNotification("test", true));
+            _miReminders.DropDownItems.Add(_miRemindersEnabled);
+            _miReminders.DropDownItems.Add(_miSnooze);
+            _miReminders.DropDownItems.Add(new ToolStripSeparator());
+            _miReminders.DropDownItems.Add(miConfigReminders);
+            _miReminders.DropDownItems.Add(miTestReminder);
+
             var miEditAct = new ToolStripMenuItem("Edit activity.json", null, (s, e) => OpenActivityFile());
 
             // Backup & Restore submenu
             _miBackup = new ToolStripMenuItem("Backup && Restore");
             _miBackupStatus = new ToolStripMenuItem("Last backup: " + _activity.LastBackupStatus) { Enabled = false };
+            _miResolveConflict = new ToolStripMenuItem("Resolve Sync Conflict…", null, (s, e) => OpenPendingConflictDialog()) { Visible = false };
             _miAutoBackup = new ToolStripMenuItem("Auto-Backup on Change", null, (s, e) =>
             {
                 _activity.AutoBackupEnabled = !_activity.AutoBackupEnabled;
                 _activity.SavePrefs();
                 UpdateMenuChecks();
             });
-            var miBackupNow = new ToolStripMenuItem("Backup Now", null, (s, e) => TriggerBackup(true, true));
+            var miBackupNow = new ToolStripMenuItem("Backup / Sync Now", null, (s, e) => TriggerBackup(true, true, false));
             var miSetCloud = new ToolStripMenuItem("Set Cloud Folder (Google Drive / OneDrive)…", null, (s, e) => ChooseBackupFolder());
             var miSetGit = new ToolStripMenuItem("Set Private GitHub Backup Repo…", null, (s, e) => ChooseGitBackupRepo());
             var miClearTargets = new ToolStripMenuItem("Clear Backup Targets", null, (s, e) => ClearBackupTargets());
-            var miRestoreCloud = new ToolStripMenuItem("Restore from Cloud Folder…", null, (s, e) => RestoreFromCloudFolder());
-            var miRestoreGit = new ToolStripMenuItem("Restore from GitHub Repo…", null, (s, e) => RestoreFromGitRepo());
+            var miRestoreCloud = new ToolStripMenuItem("Restore / Merge from Cloud Folder…", null, (s, e) => RestoreFromCloudFolder());
+            var miRestoreGit = new ToolStripMenuItem("Restore / Merge from GitHub Repo…", null, (s, e) => RestoreFromGitRepo());
             var miExport = new ToolStripMenuItem("Export Backup File…", null, (s, e) => ExportBackupFile());
-            var miImport = new ToolStripMenuItem("Import / Restore File…", null, (s, e) => ImportBackupFile());
+            var miImport = new ToolStripMenuItem("Import / Merge File…", null, (s, e) => ImportBackupFile());
 
             _miBackup.DropDownItems.Add(_miBackupStatus);
+            _miBackup.DropDownItems.Add(_miResolveConflict);
             _miBackup.DropDownItems.Add(_miAutoBackup);
             _miBackup.DropDownItems.Add(miBackupNow);
             _miBackup.DropDownItems.Add(new ToolStripSeparator());
@@ -1784,10 +3000,15 @@ namespace YearGridWidget
 
             _menu.Items.Add(_miStatus);
             _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_miQuickRate);
+            _menu.Items.Add(_miCalendar);
+            _menu.Items.Add(_miStats);
+            _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_miToday);
             _menu.Items.Add(_miYesterday);
             _menu.Items.Add(_miLast7);
-            _menu.Items.Add(_miNudge);
+            _menu.Items.Add(_miTodayLiveFill);
+            _menu.Items.Add(_miReminders);
             _menu.Items.Add(miEditAct);
             _menu.Items.Add(_miBackup);
             _menu.Items.Add(new ToolStripSeparator());
@@ -1815,7 +3036,12 @@ namespace YearGridWidget
             _tray.DoubleClick += (s, e) => SetMode(_mode == UpdateMode.Paused ? UpdateMode.Auto : UpdateMode.Paused);
             _tray.BalloonTipClicked += (s, e) =>
             {
-                try { _menu.Show(Cursor.Position); } catch { }
+                try
+                {
+                    if (_pendingConflictPlan != null) OpenPendingConflictDialog();
+                    else OpenQuickRate(DateTime.Now.Date);
+                }
+                catch { }
             };
 
             _timer = new System.Windows.Forms.Timer();
@@ -1826,7 +3052,7 @@ namespace YearGridWidget
             {
                 _backupDebounceTimer.Stop();
                 if (_activity.AutoBackupEnabled)
-                    TriggerBackup(false, !Native.IsLowBatteryOrSaver());
+                    TriggerBackup(false, !Native.IsLowBatteryOrSaver(), false);
             };
 
             SystemEvents.SessionSwitch += OnSessionSwitch;
@@ -1864,12 +3090,37 @@ namespace YearGridWidget
                 Native.SetWindowPos(Handle, Native.HWND_BOTTOM, 0, 0, _screenSize.Width, _screenSize.Height, Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
             }
             RenderAndInvalidate(true);
+            RegisterGlobalHotkey();
             ScheduleNextTick();
             Native.TrimMemory();
         }
 
+        private void RegisterGlobalHotkey()
+        {
+            try
+            {
+                _hotkeyRegistered = Native.RegisterHotKey(
+                    Handle,
+                    HotkeyIdQuickRate,
+                    Native.MOD_WIN | Native.MOD_ALT | Native.MOD_NOREPEAT,
+                    (uint)Keys.Y);
+                _miQuickRate.Text = _hotkeyRegistered
+                    ? "Quick Rate && Note… (Win+Alt+Y)"
+                    : "Quick Rate && Note…";
+            }
+            catch
+            {
+                _hotkeyRegistered = false;
+            }
+        }
+
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HotkeyIdQuickRate)
+            {
+                OpenQuickRate(DateTime.Now.Date);
+                return;
+            }
             if (m.Msg == Native.WM_NCHITTEST)
             {
                 m.Result = new IntPtr(Native.HTTRANSPARENT);
@@ -1972,8 +3223,12 @@ namespace YearGridWidget
             DateTime now = DateTime.Now;
             if (now.Minute != _lastMinute)
             {
-                if (_activity.ReloadIfChanged()) full = true;
-                MaybeShowEveningNudge(now);
+                if (_activity.ReloadIfChanged())
+                {
+                    full = true;
+                    RefreshOpenPopups();
+                }
+                CheckReminders(now);
             }
 
             if (_screenSize.IsEmpty) _screenSize = Native.GetPhysicalPrimarySize();
@@ -2008,21 +3263,163 @@ namespace YearGridWidget
             _lastMinute = now.Minute;
         }
 
-        private void MaybeShowEveningNudge(DateTime now)
+        private void CheckReminders(DateTime now)
         {
-            if (!_activity.NudgeEnabled) return;
-            string todayKey = ActivityStore.DateKey(now);
-            if (_lastNudgeDate == todayKey) return;
-            if (_activity.HasToday(now)) return;
-            if (now.Hour > 21 || (now.Hour == 21 && now.Minute >= 30))
+            string reason;
+            if (_reminders.ShouldFire(now, _activity.NudgeEnabled, _activity.HasToday(now), _activity.ReminderTimes, out reason))
             {
-                _lastNudgeDate = todayKey;
+                SendReminderNotification(reason, false);
+            }
+        }
+
+        private void SendReminderNotification(string reason, bool isTest)
+        {
+            string title = isTest ? "Year Grid Reminder (Test)" : (reason == "snooze" ? "Reminder (Snoozed)" : "Log today's focus");
+            string body = isTest
+                ? "Pick a rating below, open the note popup, or snooze."
+                : "Rate today (Rest or 0–4) or open the note popup (Win+Alt+Y).";
+            bool canSnooze = _reminders.CanSnooze(_activity.MaxSnoozes);
+
+            if (_activity.ToastActionsEnabled)
+            {
+                string err;
+                if (_toast.ShowReminderToast(title, body, _activity.SnoozeMinutes, canSnooze, out err))
+                {
+                    return;
+                }
+            }
+
+            try
+            {
+                _tray.ShowBalloonTip(8000, title, body, ToolTipIcon.Info);
+            }
+            catch { }
+        }
+
+        private void OnToastActionActivated(object sender, ToastActionEventArgs e)
+        {
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (e.Action == "save" && e.Level.HasValue)
+                    {
+                        ActivityEntry existing;
+                        string note = _activity.TryGetEntry(DateTime.Now.Date, out existing) ? existing.Note : null;
+                        ApplyEntry(DateTime.Now.Date, e.Level.Value, note);
+                    }
+                    else if (e.Action == "rate" && e.Level.HasValue)
+                    {
+                        ActivityEntry existing;
+                        string note = _activity.TryGetEntry(DateTime.Now.Date, out existing) ? existing.Note : null;
+                        ApplyEntry(DateTime.Now.Date, e.Level.Value, note);
+                    }
+                    else if (e.Action == "snooze")
+                    {
+                        SnoozeReminder(true);
+                    }
+                    else
+                    {
+                        OpenQuickRate(DateTime.Now.Date);
+                    }
+                }));
+            }
+            catch { }
+        }
+
+        private void SnoozeReminder(bool showBalloon)
+        {
+            DateTime until;
+            if (_reminders.TrySnooze(DateTime.Now, _activity.SnoozeMinutes, _activity.MaxSnoozes, out until))
+            {
+                if (showBalloon)
+                {
+                    try
+                    {
+                        _tray.ShowBalloonTip(4000, "Reminder snoozed", "Will remind again at " + until.ToString("HH:mm", CultureInfo.InvariantCulture) + ".", ToolTipIcon.Info);
+                    }
+                    catch { }
+                }
+            }
+            else if (showBalloon)
+            {
                 try
                 {
-                    _tray.ShowBalloonTip(8000, "Log today's focus", "Right-click the tray icon to rate today (Rest or 0–4).", ToolTipIcon.Info);
+                    _tray.ShowBalloonTip(4000, "Snooze limit reached", "Maximum daily snoozes reached.", ToolTipIcon.Info);
                 }
                 catch { }
             }
+        }
+
+        private void RefreshOpenPopups()
+        {
+            if (_calendarForm != null && !_calendarForm.IsDisposed && _calendarForm.Visible)
+                _calendarForm.RefreshData();
+            if (_statsForm != null && !_statsForm.IsDisposed && _statsForm.Visible)
+                _statsForm.RefreshData();
+        }
+
+        private void OpenQuickRate(DateTime date)
+        {
+            if (_quickRateForm != null && !_quickRateForm.IsDisposed)
+            {
+                _quickRateForm.SetDate(date);
+                _quickRateForm.Show();
+                _quickRateForm.Activate();
+                return;
+            }
+            _quickRateForm = new QuickRateForm(_activity, date, ApplyEntry);
+            _quickRateForm.FormClosed += (s, e) => { _quickRateForm = null; };
+            _quickRateForm.Show();
+            _quickRateForm.Activate();
+        }
+
+        private void OpenCalendar()
+        {
+            if (_calendarForm != null && !_calendarForm.IsDisposed)
+            {
+                _calendarForm.RefreshData();
+                _calendarForm.Show();
+                _calendarForm.Activate();
+                return;
+            }
+            _calendarForm = new CalendarForm(_activity, ApplyEntry, OpenQuickRate, OpenStats);
+            _calendarForm.FormClosed += (s, e) => { _calendarForm = null; };
+            _calendarForm.Show();
+            _calendarForm.Activate();
+        }
+
+        private void OpenStats(int year)
+        {
+            if (_statsForm != null && !_statsForm.IsDisposed)
+            {
+                _statsForm.SelectYear(year);
+                _statsForm.Show();
+                _statsForm.Activate();
+                return;
+            }
+            _statsForm = new StatsForm(_activity, year);
+            _statsForm.FormClosed += (s, e) => { _statsForm = null; };
+            _statsForm.Show();
+            _statsForm.Activate();
+        }
+
+        private void OpenReminders()
+        {
+            if (_remindersForm != null && !_remindersForm.IsDisposed)
+            {
+                _remindersForm.Show();
+                _remindersForm.Activate();
+                return;
+            }
+            _remindersForm = new RemindersForm(_activity, _toast.IsCompiledWithWinRt, () => SendReminderNotification("test", true));
+            _remindersForm.FormClosed += (s, e) =>
+            {
+                _remindersForm = null;
+                UpdateMenuChecks();
+            };
+            _remindersForm.Show();
+            _remindersForm.Activate();
         }
 
         private void PopulateRatingSubmenu(ToolStripMenuItem parent, DateTime date)
@@ -2048,6 +3445,8 @@ namespace YearGridWidget
                 parent.DropDownItems.Add(item);
             }
             parent.DropDownItems.Add(new ToolStripSeparator());
+            var noteItem = new ToolStripMenuItem("Add / Edit Note…", null, (s, e) => OpenQuickRate(date));
+            parent.DropDownItems.Add(noteItem);
             var clearItem = new ToolStripMenuItem("Clear rating", null, (s, e) => ApplyRating(date, null))
             {
                 Enabled = hasCurrent
@@ -2079,14 +3478,27 @@ namespace YearGridWidget
                 PopulateRatingSubmenu(dayItem, dt);
                 _miLast7.DropDownItems.Add(dayItem);
             }
+            UpdateMenuChecks();
         }
 
         private void ApplyRating(DateTime date, int? level)
         {
-            _activity.SetLevel(date, level);
+            ActivityEntry existing;
+            string keepNote = level.HasValue && _activity.TryGetEntry(date, out existing) ? existing.Note : null;
+            ApplyEntry(date, level, keepNote);
+        }
+
+        private void ApplyEntry(DateTime date, int? level, string note)
+        {
+            _activity.SetEntry(date, level, note);
+            if (date.Date == DateTime.Now.Date && level.HasValue)
+            {
+                _reminders.ClearSnooze();
+            }
             RenderAndInvalidate(true);
             UpdateTrayBadgeAndTooltip();
-            if (_activity.AutoBackupEnabled && (!string.IsNullOrWhiteSpace(_activity.BackupFolder) || !string.IsNullOrWhiteSpace(_activity.GitBackupDir)))
+            RefreshOpenPopups();
+            if (_activity.AutoBackupEnabled && HasBackupTarget())
             {
                 _backupDebounceTimer.Stop();
                 _backupDebounceTimer.Start();
@@ -2098,7 +3510,7 @@ namespace YearGridWidget
             return !string.IsNullOrWhiteSpace(_activity.BackupFolder) || !string.IsNullOrWhiteSpace(_activity.GitBackupDir);
         }
 
-        private void TriggerBackup(bool showSuccessToast, bool allowGit)
+        private void TriggerBackup(bool showSuccessToast, bool allowGit, bool skipRemoteCheck)
         {
             if (_backupBusy) return;
             if (!HasBackupTarget())
@@ -2110,42 +3522,106 @@ namespace YearGridWidget
 
             _activity.EnsureFileExists();
             _backupBusy = true;
-            _miBackupStatus.Text = "Backing up…";
+            _miBackupStatus.Text = "Syncing…";
 
             string actPath = _activity.FilePath;
+            string appDir = _appDir;
             string cloudDir = _activity.BackupFolder;
             string gitDir = _activity.GitBackupDir;
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string summary, err;
-                bool ok = BackupManager.RunBackup(actPath, cloudDir, gitDir, allowGit, out summary, out err);
+                BackupResult result = BackupManager.RunBackup(actPath, appDir, cloudDir, gitDir, allowGit, skipRemoteCheck);
                 try
                 {
                     BeginInvoke(new Action(() =>
                     {
                         _backupBusy = false;
-                        string stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-                        if (ok)
+                        if (result.LocalUpdated)
                         {
-                            _activity.LastBackupUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-                            _activity.LastBackupStatus = stamp + " (" + summary + ")";
+                            _activity.ReloadNow();
+                            RenderAndInvalidate(true);
+                            UpdateTrayBadgeAndTooltip();
+                            RefreshOpenPopups();
+                        }
+
+                        string stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                        if (result.HasMergeConflicts && result.ConflictPlan != null)
+                        {
+                            _pendingConflictPlan = result.ConflictPlan;
+                            _pendingConflictSource = result.ConflictSourceLabel;
+                            _miResolveConflict.Visible = true;
+                            _activity.LastBackupStatus = "Conflict (" + result.ConflictPlan.Conflicts.Count + " day(s))";
                             _activity.SavePrefs();
                             UpdateBackupStatusLabel();
                             if (showSuccessToast)
-                                _tray.ShowBalloonTip(5000, "Backup complete", "Saved to " + summary + ".", ToolTipIcon.Info);
+                            {
+                                OpenPendingConflictDialog();
+                            }
+                            else
+                            {
+                                _tray.ShowBalloonTip(9000, "Sync conflict detected",
+                                    result.ConflictPlan.Conflicts.Count + " day(s) differ with " + result.ConflictSourceLabel + ". Click here to review & merge.",
+                                    ToolTipIcon.Warning);
+                            }
+                        }
+                        else if (result.Success)
+                        {
+                            _pendingConflictPlan = null;
+                            _pendingConflictSource = null;
+                            _miResolveConflict.Visible = false;
+                            _activity.LastBackupUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                            _activity.LastBackupStatus = stamp + " (" + result.Summary + ")";
+                            _activity.SavePrefs();
+                            UpdateBackupStatusLabel();
+                            if (showSuccessToast || result.AutoMergedIncomingCount > 0)
+                            {
+                                string body = result.AutoMergedIncomingCount > 0
+                                    ? "Synced +" + result.AutoMergedIncomingCount + " remote day(s) and saved to " + result.Summary + "."
+                                    : "Saved to " + result.Summary + ".";
+                                _tray.ShowBalloonTip(5000, "Backup complete", body, ToolTipIcon.Info);
+                            }
                         }
                         else
                         {
-                            _activity.LastBackupStatus = "Failed: " + (string.IsNullOrEmpty(err) ? "Unknown error" : err);
+                            _activity.LastBackupStatus = "Failed: " + (string.IsNullOrEmpty(result.Error) ? "Unknown error" : result.Error);
                             _activity.SavePrefs();
                             UpdateBackupStatusLabel();
-                            _tray.ShowBalloonTip(8000, "Backup failed", string.IsNullOrEmpty(err) ? "Check backup settings." : err, ToolTipIcon.Warning);
+                            _tray.ShowBalloonTip(8000, "Backup failed", string.IsNullOrEmpty(result.Error) ? "Check backup settings." : result.Error, ToolTipIcon.Warning);
                         }
                     }));
                 }
                 catch { _backupBusy = false; }
             });
+        }
+
+        private void OpenPendingConflictDialog()
+        {
+            if (_pendingConflictPlan == null) return;
+            using (var dlg = new MergeConflictForm(_pendingConflictPlan, _pendingConflictSource ?? "remote", false))
+            {
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    var merged = ActivityMerge.Apply(_pendingConflictPlan, dlg.Choices);
+                    try
+                    {
+                        BackupManager.SaveSafetyBackup(_activity.FilePath, _appDir);
+                        _activity.ReplaceEntriesAndSave(merged);
+                        _pendingConflictPlan = null;
+                        _pendingConflictSource = null;
+                        _miResolveConflict.Visible = false;
+                        RenderAndInvalidate(true);
+                        UpdateTrayBadgeAndTooltip();
+                        RefreshOpenPopups();
+                        // Push resolved merge cleanly without re-tripping conflict check
+                        TriggerBackup(true, true, true);
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show("Failed to apply merge:\n" + ex.Message, "Merge Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
+            }
         }
 
         private void UpdateBackupStatusLabel()
@@ -2167,7 +3643,7 @@ namespace YearGridWidget
                     _activity.BackupFolder = dlg.SelectedPath;
                     _activity.SavePrefs();
                     UpdateMenuChecks();
-                    TriggerBackup(true, false);
+                    TriggerBackup(true, false, false);
                 }
             }
         }
@@ -2196,7 +3672,7 @@ namespace YearGridWidget
                     _activity.GitBackupDir = picked;
                     _activity.SavePrefs();
                     UpdateMenuChecks();
-                    TriggerBackup(true, true);
+                    TriggerBackup(true, true, false);
                 }
             }
         }
@@ -2208,6 +3684,9 @@ namespace YearGridWidget
             {
                 _activity.BackupFolder = "";
                 _activity.GitBackupDir = "";
+                _pendingConflictPlan = null;
+                _pendingConflictSource = null;
+                _miResolveConflict.Visible = false;
                 _activity.SavePrefs();
                 UpdateMenuChecks();
             }
@@ -2237,7 +3716,17 @@ namespace YearGridWidget
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 string o, e;
-                bool ok = BackupManager.RunGit(gitDir, "pull --ff-only", 30000, out o, out e);
+                bool hasRemote = BackupManager.RunGit(gitDir, "remote", 10000, out o, out e) && !string.IsNullOrWhiteSpace(o);
+                bool ok = true;
+                if (hasRemote)
+                {
+                    ok = BackupManager.RunGit(gitDir, "pull --rebase --autostash", 30000, out o, out e);
+                    if (!ok)
+                    {
+                        string dummyO, dummyE;
+                        BackupManager.RunGit(gitDir, "rebase --abort", 10000, out dummyO, out dummyE);
+                    }
+                }
                 try
                 {
                     BeginInvoke(new Action(() =>
@@ -2245,7 +3734,20 @@ namespace YearGridWidget
                         _backupBusy = false;
                         if (!ok)
                         {
-                            MessageBox.Show("git pull failed:\n" + (string.IsNullOrEmpty(e) ? o : e), "Restore from GitHub", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            // Even if rebase conflicted, offer to merge from @{u}:activity.json
+                            string remoteJson, dummyE;
+                            if (BackupManager.RunGit(gitDir, "show @{u}:activity.json", 15000, out remoteJson, out dummyE))
+                            {
+                                Dictionary<string, ActivityEntry> remEntries;
+                                Dictionary<string, object> remExtras;
+                                string pErr;
+                                if (ActivityStore.ParseJsonText(remoteJson, out remEntries, out remExtras, out pErr))
+                                {
+                                    ConfirmAndMergeEntries(remEntries, "GitHub backup repo (remote)", DateTime.Now);
+                                    return;
+                                }
+                            }
+                            MessageBox.Show("git pull --rebase failed:\n" + (string.IsNullOrEmpty(e) ? o : e), "Restore from GitHub", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                             return;
                         }
                         ConfirmAndRestore(Path.Combine(gitDir, "activity.json"), "GitHub backup repo");
@@ -2282,7 +3784,7 @@ namespace YearGridWidget
         {
             using (var dlg = new OpenFileDialog())
             {
-                dlg.Title = "Restore Year Grid Backup";
+                dlg.Title = "Import / Merge Year Grid Backup";
                 dlg.Filter = "JSON backup (*.json)|*.json|All files (*.*)|*.*";
                 if (dlg.ShowDialog() == DialogResult.OK)
                 {
@@ -2293,32 +3795,47 @@ namespace YearGridWidget
 
         private void ConfirmAndRestore(string backupPath, string sourceLabel)
         {
-            int count;
+            Dictionary<string, ActivityEntry> incoming;
+            Dictionary<string, object> extras;
             string err;
-            if (!ActivityStore.ValidateJsonFile(backupPath, out count, out err))
+            if (!ActivityStore.ParseJsonFile(backupPath, out incoming, out extras, out err))
             {
                 MessageBox.Show("Cannot restore from " + sourceLabel + ":\n" + err, "Restore Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            DateTime wt = File.GetLastWriteTime(backupPath);
-            string msg = string.Format(CultureInfo.InvariantCulture,
-                "Restore {0} logged day(s) from {1}?\nBackup modified: {2:yyyy-MM-dd HH:mm}\n\nA safety copy of your current activity.json will be saved under output\\backups\\.",
-                count, sourceLabel, wt);
-            if (MessageBox.Show(msg, "Confirm Restore", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                return;
+            ConfirmAndMergeEntries(incoming, sourceLabel, File.GetLastWriteTime(backupPath));
+        }
 
-            try
+        private void ConfirmAndMergeEntries(Dictionary<string, ActivityEntry> incoming, string sourceLabel, DateTime modified)
+        {
+            var localSnap = _activity.GetEntriesSnapshot();
+            MergePlan plan = ActivityMerge.Compute(localSnap, incoming);
+            if (plan.OnlyIncoming.Count == 0 && plan.Conflicts.Count == 0 && plan.OnlyLocal.Count == localSnap.Count)
             {
-                BackupManager.SaveSafetyBackup(_activity.FilePath, _appDir);
-                BackupManager.AtomicCopy(backupPath, _activity.FilePath);
-                _activity.ReloadNow();
-                RenderAndInvalidate(true);
-                UpdateTrayBadgeAndTooltip();
-                _tray.ShowBalloonTip(5000, "Restore complete", "Restored " + count + " logged day(s).", ToolTipIcon.Info);
+                MessageBox.Show("Already up to date with " + sourceLabel + ".\nNo new or conflicting days found.", "Merge / Restore", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
             }
-            catch (Exception ex)
+
+            using (var dlg = new MergeConflictForm(plan, sourceLabel, true))
             {
-                MessageBox.Show("Restore failed:\n" + ex.Message, "Restore Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (dlg.ShowDialog() != DialogResult.OK) return;
+                try
+                {
+                    BackupManager.SaveSafetyBackup(_activity.FilePath, _appDir);
+                    Dictionary<string, ActivityEntry> finalEntries = dlg.ReplaceAll
+                        ? incoming
+                        : ActivityMerge.Apply(plan, dlg.Choices);
+                    _activity.ReplaceEntriesAndSave(finalEntries);
+                    RenderAndInvalidate(true);
+                    UpdateTrayBadgeAndTooltip();
+                    RefreshOpenPopups();
+                    string modeTxt = dlg.ReplaceAll ? "Replaced with " : "Merged to ";
+                    _tray.ShowBalloonTip(5000, "Restore complete", modeTxt + finalEntries.Count + " logged day(s).", ToolTipIcon.Info);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Restore failed:\n" + ex.Message, "Restore Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
             }
         }
 
@@ -2406,8 +3923,13 @@ namespace YearGridWidget
             _miLive.Checked = _mode == UpdateMode.Live1s;
             _miEco.Checked = _mode == UpdateMode.Eco1m;
             _miPause.Checked = _mode == UpdateMode.Paused;
-            _miNudge.Checked = _activity.NudgeEnabled;
+            _miTodayLiveFill.Checked = _activity.ShowTodayProgressWhenRated;
+            _miRemindersEnabled.Checked = _activity.NudgeEnabled;
+            _miSnooze.Text = string.Format(CultureInfo.InvariantCulture, "Snooze Reminder ({0}m)", _activity.SnoozeMinutes);
+            _miSnooze.Enabled = !_activity.HasToday(DateTime.Now) && _reminders.CanSnooze(_activity.MaxSnoozes);
+            _miReminders.Text = "Reminders (" + _activity.ReminderTimes.Replace(",", ", ") + ")";
             _miAutoBackup.Checked = _activity.AutoBackupEnabled;
+            _miResolveConflict.Visible = _pendingConflictPlan != null;
             _miStartup.Checked = File.Exists(_startupLnk);
             UpdateBackupStatusLabel();
         }
@@ -2531,6 +4053,17 @@ namespace YearGridWidget
         {
             if (disposing)
             {
+                if (_hotkeyRegistered)
+                {
+                    try { Native.UnregisterHotKey(Handle, HotkeyIdQuickRate); } catch { }
+                    _hotkeyRegistered = false;
+                }
+                if (_quickRateForm != null && !_quickRateForm.IsDisposed) _quickRateForm.Dispose();
+                if (_calendarForm != null && !_calendarForm.IsDisposed) _calendarForm.Dispose();
+                if (_statsForm != null && !_statsForm.IsDisposed) _statsForm.Dispose();
+                if (_remindersForm != null && !_remindersForm.IsDisposed) _remindersForm.Dispose();
+                _toast.ActionActivated -= OnToastActionActivated;
+                _toast.Dispose();
                 _timer.Stop();
                 _timer.Dispose();
                 _backupDebounceTimer.Stop();
@@ -2564,6 +4097,7 @@ namespace YearGridWidget
             string simDate = null;
             string activityPath = null;
             bool allowAttach = true;
+            bool? showTodayProgOverride = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -2571,6 +4105,8 @@ namespace YearGridWidget
                 else if (args[i] == "--simulate" && i + 1 < args.Length) simDate = args[++i];
                 else if (args[i] == "--activity" && i + 1 < args.Length) activityPath = args[++i];
                 else if (args[i] == "--no-attach") allowAttach = false;
+                else if (args[i] == "--show-today-progress") showTodayProgOverride = true;
+                else if (args[i] == "--hide-today-progress") showTodayProgOverride = false;
             }
 
             if (!string.IsNullOrEmpty(previewPath))
@@ -2583,7 +4119,10 @@ namespace YearGridWidget
                 {
                     if (!string.IsNullOrEmpty(activityPath))
                     {
-                        r.SetActivityStore(new ActivityStore(activityPath, activityPath + ".ini"));
+                        var store = new ActivityStore(activityPath, activityPath + ".ini");
+                        if (showTodayProgOverride.HasValue)
+                            store.ShowTodayProgressWhenRated = showTodayProgOverride.Value;
+                        r.SetActivityStore(store);
                     }
                     r.Update(dt, sz.Width, sz.Height, true);
                     string dir = Path.GetDirectoryName(previewPath);

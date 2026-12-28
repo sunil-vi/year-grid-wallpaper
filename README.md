@@ -15,16 +15,21 @@ A lightweight Windows desktop widget that displays a GitHub-style activity grid 
   - Future days show clean subtle outlines (`#161b22` / `#2a313c`).
   - Live Today square with whole-cell tint, bottom-to-top fill, and clockwise rounded-rect border ring.
   - Bold `HH:mm:ss` clock, 6-decimal year progress bar, and live Month / Today / Hour countdowns.
-- **Manual daily activity ratings (tray menu):**
+- **Manual daily activity ratings & journal (tray menu & popups):**
+  - **Quick Rate & Note popup** (tray menu or **`Win+Alt+Y`** global hotkey) to rate any day and attach multiline notes without opening Notepad.
+  - **Interactive Calendar & History viewer** to browse previous years, spot noted days, hover for details, and click any day to backfill ratings and notes.
+  - **Stats & Year in Review popup** showing current & longest streaks, monthly average trend bars, rating distribution (`Rest`, `0`–`4`), strongest/weakest weekday, and year-over-year comparison.
   - Rate `Today`, `Yesterday`, or `Last 7 Days` (`4 · Peak`, `3 · Deep`, `2 · Good`, `1 · Low`, `0 · Missed`, or `Rest / Off` which preserves streaks).
-  - Unrated amber dot badge on the tray icon + toggleable evening nudge (`21:30`).
+  - Toggleable **Live Fill on Rated Today** keeps bottom-to-top day progress and a crisp waterline visible even after Today has been rated.
+  - Unrated amber dot badge on the tray icon + **customizable reminders** (multiple `HH:mm` times, snooze duration & daily limit, and Windows toast notifications with quick-rate buttons plus tray balloon fallback).
   - Live streak and yearly average shown right under the grid.
-  - Stored locally in `activity.json` (auto-reloads when edited).
-- **Backup & Restore (tray menu):**
-  - **Cloud folder** (Google Drive / OneDrive / local folder) with monthly snapshots under `year-grid-snapshots\`.
-  - **Private GitHub backup repo** (uses your existing Git Credential Manager, non-interactive, refuses to point at the app repo itself).
+  - Stored locally in `activity.json` using proper .NET JSON serialization (multiline notes, unicode, and unknown future fields preserved; auto-reloads when edited).
+- **Backup, Multi-Device Merge & Restore (tray menu):**
+  - **Cloud folder** (Google Drive / OneDrive / local folder) with monthly snapshots under `year-grid-snapshots\` and safe merge check before overwriting.
+  - **Private GitHub backup repo** (uses your existing Git Credential Manager, non-interactive, refuses to point at the app repo itself) with non-destructive **`git pull --rebase --autostash`**, automatic `rebase --abort` on conflict, and one-shot retry on push races.
+  - **Date-by-date Merge & Conflict Resolution dialog** on restore, import, or remote sync conflicts (pick `Local` or `Incoming` per conflicting day, or `Replace All`).
   - **Local JSON Export / Import**.
-  - Every restore validates JSON and saves a safety copy under `output\backups\` first.
+  - Every restore or auto-merge validates JSON and saves a safety copy under `output\backups\` first.
 
 ## Build & Install
 
@@ -105,9 +110,11 @@ Start-ScheduledTask -TaskName "YearGridWidget"
 ## Tray Menu
 
 Right-click the green grid icon in the Windows system tray to:
-- Log **Today**, **Yesterday**, or **Last 7 Days**
-- Toggle **Evening Nudge (21:30)** or open **`activity.json`**
-- Configure **Backup & Restore** (Cloud Folder, private GitHub repo, Export/Import)
+- **Quick Rate & Note… (`Win+Alt+Y`)**, **Calendar & History…**, or **Stats & Year in Review…**
+- Log **Today**, **Yesterday**, or **Last 7 Days** (each with **Add / Edit Note…**)
+- Toggle **Live Fill on Rated Today**
+- Configure **Reminders** (enabled toggle, snooze, multiple `HH:mm` times, Windows toast quick-rate buttons, test notification) or open **`activity.json`**
+- Configure **Backup & Restore** (Cloud Folder, private GitHub repo, Sync Now, Resolve Sync Conflict, Merge/Restore, Export/Import)
 - Switch update mode: **Auto (1s / Eco on battery)**, **Live (1s)**, **Eco (1m)**, or **Paused** *(double-click icon to toggle pause)*
 - **Re-attach Behind Icons**, **Start with Windows**, **Open Folder**, or **Exit**
 
@@ -116,6 +123,7 @@ Right-click the green grid icon in the Windows system tray to:
 ```powershell
 .\YearGridWidget.exe --preview .\output\preview.png --simulate "2026-12-26 22:00:00"
 .\YearGridWidget.exe --preview .\output\preview.png --activity .\activity.json
+.\YearGridWidget.exe --preview .\output\preview.png --activity .\activity.json --hide-today-progress
 .\YearGridWidget.exe --no-attach
 ```
 
