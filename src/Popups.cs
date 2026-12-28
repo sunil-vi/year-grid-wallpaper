@@ -247,6 +247,8 @@ namespace YearGridWidget
                 _txtNote.Focus();
                 _txtNote.SelectionStart = _txtNote.Text.Length;
             };
+            // Drop TopMost once user clicks another app so we never sit above games/IDEs/browsers
+            Deactivate += (s, e) => { if (TopMost) TopMost = false; };
         }
 
         private void PositionNearCorner()

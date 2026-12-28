@@ -164,6 +164,9 @@ namespace YearGridWidget
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentProcessId();
+
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -223,6 +226,11 @@ namespace YearGridWidget
         public const int SRCCOPY = 0x00CC0020;
         public const int RGN_OR = 2;
         public const int DWMWA_CLOAKED = 14;
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+
+        private static readonly uint SelfPid = GetCurrentProcessId();
+        [ThreadStatic]
+        private static StringBuilder _clsBuf;
 
         public const uint MOD_ALT = 0x0001;
         public const uint MOD_CONTROL = 0x0002;
@@ -308,50 +316,49 @@ namespace YearGridWidget
             return true;
         }
 
-        public static bool IsPrimaryDesktopCovered(Size primarySize)
+        public static bool IsPrimaryDesktopCovered(Rectangle workArea, Size primarySize)
         {
             try
             {
-                Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+                Rectangle wa = workArea;
                 if (wa.Width <= 0 || wa.Height <= 0)
                 {
                     wa = new Rectangle(0, 0, Math.Max(800, primarySize.Width), Math.Max(600, primarySize.Height));
                 }
-                uint selfPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+                long minArea = ((long)wa.Width * wa.Height * 98) / 100;
+                int minW = wa.Width - 16;
+                int minH = wa.Height - 16;
+                StringBuilder sb = _clsBuf;
+                if (sb == null) { sb = new StringBuilder(64); _clsBuf = sb; }
                 bool covered = false;
-                var sb = new StringBuilder(64);
 
                 EnumWindows((hWnd, lp) =>
                 {
                     if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
 
-                    uint pid;
-                    GetWindowThreadProcessId(hWnd, out pid);
-                    if (pid == selfPid) return true;
-
-                    int cloaked;
-                    if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0)
-                        return true;
-
-                    long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE);
-                    if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
-                    if ((exStyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) return true;
-
+                    // Cheap geometry filter first so DWM/style queries are skipped for most windows
                     RECT rc;
                     if (!GetWindowRect(hWnd, out rc)) return true;
-                    int rw = rc.Right - rc.Left;
-                    int rh = rc.Bottom - rc.Top;
-                    if (rw < wa.Width - 16 || rh < wa.Height - 16) return true;
+                    if ((rc.Right - rc.Left) < minW || (rc.Bottom - rc.Top) < minH) return true;
 
-                    // Verify intersection covers >= 98% of primary working area
                     int ix1 = Math.Max(wa.Left, rc.Left);
                     int iy1 = Math.Max(wa.Top, rc.Top);
                     int ix2 = Math.Min(wa.Right, rc.Right);
                     int iy2 = Math.Min(wa.Bottom, rc.Bottom);
                     if (ix2 <= ix1 || iy2 <= iy1) return true;
-                    long coverArea = (long)(ix2 - ix1) * (iy2 - iy1);
-                    long totalArea = (long)wa.Width * wa.Height;
-                    if (coverArea * 100 < totalArea * 98) return true;
+                    if ((long)(ix2 - ix1) * (iy2 - iy1) < minArea) return true;
+
+                    uint pid;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (pid == SelfPid) return true;
+
+                    long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE);
+                    if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+                    if ((exStyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) return true;
+
+                    int cloaked;
+                    if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0)
+                        return true;
 
                     sb.Length = 0;
                     GetClassName(hWnd, sb, sb.Capacity);
@@ -416,7 +423,8 @@ namespace YearGridWidget
             if (progman == IntPtr.Zero) return host;
 
             IntPtr result;
-            SendMessageTimeout(progman, 0x052C, new IntPtr(0xD), new IntPtr(0x1), 0, 1000, out result);
+            // SMTO_ABORTIFHUNG avoids waiting on Explorer if the shell is momentarily busy
+            SendMessageTimeout(progman, 0x052C, new IntPtr(0xD), new IntPtr(0x1), SMTO_ABORTIFHUNG, 500, out result);
 
             // Windows 11 24H2+ (Build 26100+): SHELLDLL_DefView and WorkerW are both children of Progman
             IntPtr defViewChild = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
@@ -1671,16 +1679,25 @@ namespace YearGridWidget
                 psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
-                    var stdout = p.StandardOutput.ReadToEnd();
-                    var stderr = p.StandardError.ReadToEnd();
+                    var stdout = new StringBuilder();
+                    var stderr = new StringBuilder();
+                    var outLock = new object();
+                    var errLock = new object();
+                    p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (outLock) stdout.AppendLine(e.Data); };
+                    p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (errLock) stderr.AppendLine(e.Data); };
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+
                     if (!p.WaitForExit(timeoutMs))
                     {
                         try { p.Kill(); } catch { }
+                        try { p.WaitForExit(2000); } catch { }
                         error = "git " + args + " timed out.";
                         return false;
                     }
-                    output = (stdout ?? "").Trim();
-                    error = (stderr ?? "").Trim();
+                    p.WaitForExit(); // flush async stdout/stderr callbacks
+                    lock (outLock) output = stdout.ToString().Trim();
+                    lock (errLock) error = stderr.ToString().Trim();
                     return p.ExitCode == 0;
                 }
             }
@@ -3218,6 +3235,7 @@ namespace YearGridWidget
         private readonly ToolStripMenuItem _miPause;
         private readonly ToolStripMenuItem _miStartup;
         private readonly System.Windows.Forms.Timer _backupDebounceTimer;
+        private readonly System.Windows.Forms.Timer _displayChangeTimer;
         private readonly uint _wmTaskbarCreated;
         private readonly bool _allowAttach;
         private readonly string _startupLnk;
@@ -3235,6 +3253,7 @@ namespace YearGridWidget
         private readonly List<Rectangle> _pendingDirtyRects = new List<Rectangle>(8);
         private bool? _iconRatedState = null;
         private Size _screenSize = Size.Empty;
+        private Rectangle _workArea = Rectangle.Empty;
         private Icon _trayIcon;
         private MergePlan _pendingConflictPlan;
         private string _pendingConflictSource;
@@ -3402,6 +3421,16 @@ namespace YearGridWidget
                     TriggerBackup(false, !Native.IsLowBatteryOrSaver(), false);
             };
 
+            _displayChangeTimer = new System.Windows.Forms.Timer { Interval = 350 };
+            _displayChangeTimer.Tick += (s, e) =>
+            {
+                _displayChangeTimer.Stop();
+                _screenSize = Native.GetPhysicalPrimarySize();
+                _workArea = Screen.PrimaryScreen.WorkingArea;
+                if (_allowAttach) AttachToDesktop();
+                RenderAndInvalidate(true);
+            };
+
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
@@ -3427,6 +3456,7 @@ namespace YearGridWidget
         {
             base.OnLoad(e);
             _screenSize = Native.GetPhysicalPrimarySize();
+            _workArea = Screen.PrimaryScreen.WorkingArea;
             if (_allowAttach)
             {
                 AttachToDesktop();
@@ -3572,9 +3602,13 @@ namespace YearGridWidget
             {
                 DateTime now = DateTime.Now;
                 bool minuteChanged = now.Minute != _lastMinute;
-                if (_screenSize.IsEmpty) _screenSize = Native.GetPhysicalPrimarySize();
+                if (_screenSize.IsEmpty)
+                {
+                    _screenSize = Native.GetPhysicalPrimarySize();
+                    _workArea = Screen.PrimaryScreen.WorkingArea;
+                }
 
-                if (Native.IsPrimaryDesktopCovered(_screenSize))
+                if (Native.IsPrimaryDesktopCovered(_workArea, _screenSize))
                 {
                     // Skip all GDI+ drawing & DWM commits while obscured by a maximized window,
                     // while keeping 1-minute reminders and external file reloads active.
@@ -3779,6 +3813,7 @@ namespace YearGridWidget
             if (_quickRateForm != null && !_quickRateForm.IsDisposed)
             {
                 _quickRateForm.SetDate(date);
+                _quickRateForm.TopMost = true;
                 _quickRateForm.Show();
                 _quickRateForm.BringToFront();
                 Native.SetForegroundWindow(_quickRateForm.Handle);
@@ -4382,13 +4417,20 @@ namespace YearGridWidget
                 };
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
-                    string stdout = p.StandardOutput.ReadToEnd();
+                    var stdout = new StringBuilder();
+                    var outLock = new object();
+                    p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (outLock) stdout.AppendLine(e.Data); };
+                    p.ErrorDataReceived += (s, e) => { }; // drain stderr asynchronously to prevent pipe deadlocks
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
                     if (!p.WaitForExit(5000))
                     {
                         try { p.Kill(); } catch { }
+                        try { p.WaitForExit(1000); } catch { }
                         return false;
                     }
-                    output = (stdout ?? "").Trim();
+                    p.WaitForExit();
+                    lock (outLock) output = stdout.ToString().Trim();
                     return p.ExitCode == 0;
                 }
             }
@@ -4510,9 +4552,9 @@ namespace YearGridWidget
 
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
         {
-            _screenSize = Native.GetPhysicalPrimarySize();
-            if (_allowAttach) AttachToDesktop();
-            RenderAndInvalidate(true);
+            // Debounce so Windows/Explorer finishes monitor reconfiguration before re-attaching
+            _displayChangeTimer.Stop();
+            _displayChangeTimer.Start();
         }
 
         private static Icon CreateGridTrayIcon(bool showUnratedDot)
@@ -4569,6 +4611,8 @@ namespace YearGridWidget
                 _timer.Dispose();
                 _backupDebounceTimer.Stop();
                 _backupDebounceTimer.Dispose();
+                _displayChangeTimer.Stop();
+                _displayChangeTimer.Dispose();
                 SystemEvents.SessionSwitch -= OnSessionSwitch;
                 SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                 SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
