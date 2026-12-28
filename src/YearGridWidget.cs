@@ -155,6 +155,75 @@ namespace YearGridWidget
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int attrValue, int attrSize);
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint iUsage, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
+
+        [DllImport("gdi32.dll")]
+        public static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int rop);
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+
+        [DllImport("gdi32.dll")]
+        public static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
+
+        [DllImport("user32.dll")]
+        public static extern bool InvalidateRgn(IntPtr hWnd, IntPtr hRgn, bool bErase);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader;
+            public uint bmiColors;
+        }
+
+        public const int SRCCOPY = 0x00CC0020;
+        public const int RGN_OR = 2;
+        public const int DWMWA_CLOAKED = 14;
+
         public const uint MOD_ALT = 0x0001;
         public const uint MOD_CONTROL = 0x0002;
         public const uint MOD_SHIFT = 0x0004;
@@ -237,6 +306,69 @@ namespace YearGridWidget
                 return state == 5 || state == 6;
             }
             return true;
+        }
+
+        public static bool IsPrimaryDesktopCovered(Size primarySize)
+        {
+            try
+            {
+                Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+                if (wa.Width <= 0 || wa.Height <= 0)
+                {
+                    wa = new Rectangle(0, 0, Math.Max(800, primarySize.Width), Math.Max(600, primarySize.Height));
+                }
+                uint selfPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+                bool covered = false;
+                var sb = new StringBuilder(64);
+
+                EnumWindows((hWnd, lp) =>
+                {
+                    if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+
+                    uint pid;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (pid == selfPid) return true;
+
+                    int cloaked;
+                    if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0)
+                        return true;
+
+                    long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE);
+                    if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+                    if ((exStyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) return true;
+
+                    RECT rc;
+                    if (!GetWindowRect(hWnd, out rc)) return true;
+                    int rw = rc.Right - rc.Left;
+                    int rh = rc.Bottom - rc.Top;
+                    if (rw < wa.Width - 16 || rh < wa.Height - 16) return true;
+
+                    // Verify intersection covers >= 98% of primary working area
+                    int ix1 = Math.Max(wa.Left, rc.Left);
+                    int iy1 = Math.Max(wa.Top, rc.Top);
+                    int ix2 = Math.Min(wa.Right, rc.Right);
+                    int iy2 = Math.Min(wa.Bottom, rc.Bottom);
+                    if (ix2 <= ix1 || iy2 <= iy1) return true;
+                    long coverArea = (long)(ix2 - ix1) * (iy2 - iy1);
+                    long totalArea = (long)wa.Width * wa.Height;
+                    if (coverArea * 100 < totalArea * 98) return true;
+
+                    sb.Length = 0;
+                    GetClassName(hWnd, sb, sb.Capacity);
+                    string cls = sb.ToString();
+                    if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "DV2ControlHost" || cls == "Windows.UI.Core.CoreWindow")
+                        return true;
+
+                    covered = true;
+                    return false;
+                }, IntPtr.Zero);
+
+                return covered;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static bool IsLowBatteryOrSaver()
@@ -1297,16 +1429,30 @@ namespace YearGridWidget
 
         public YearStats GetYearStats(int year, DateTime today)
         {
+            return GetYearStats(year, today, null);
+        }
+
+        public YearStats GetYearStats(int year, DateTime today, int? precomputedAllTimeBest)
+        {
             var stats = new YearStats { Year = year };
             stats.CurrentStreak = ComputeStreak(today);
 
             DateTime yearStart = new DateTime(year, 1, 1);
             DateTime yearEnd = new DateTime(year, 12, 31);
 
-            int bestYear, bestAll;
-            DateTime bs, be, abs, abe;
+            int bestYear;
+            DateTime bs, be;
             ComputeLongestStreak(yearStart, yearEnd, out bestYear, out bs, out be);
-            ComputeLongestStreak(null, null, out bestAll, out abs, out abe);
+            int bestAll;
+            if (precomputedAllTimeBest.HasValue)
+            {
+                bestAll = precomputedAllTimeBest.Value;
+            }
+            else
+            {
+                DateTime abs, abe;
+                ComputeLongestStreak(null, null, out bestAll, out abs, out abe);
+            }
             stats.YearLongestStreak = bestYear;
             stats.YearLongestStart = bs;
             stats.YearLongestEnd = be;
@@ -1566,7 +1712,25 @@ namespace YearGridWidget
             if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
             string dst = Path.Combine(dir, "activity-before-restore-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".json");
             File.Copy(activityPath, dst, true);
+            PruneOldBackups(dir, 20);
             return dst;
+        }
+
+        public static void PruneOldBackups(string dir, int keepCount)
+        {
+            try
+            {
+                if (keepCount <= 0 || !Directory.Exists(dir)) return;
+                string[] files = Directory.GetFiles(dir, "activity-before-restore-*.json");
+                if (files.Length <= keepCount) return;
+                Array.Sort(files, StringComparer.Ordinal);
+                int removeCount = files.Length - keepCount;
+                for (int i = 0; i < removeCount; i++)
+                {
+                    try { File.Delete(files[i]); } catch { }
+                }
+            }
+            catch { }
         }
 
         private static bool SyncWithGitRepo(
@@ -1610,20 +1774,6 @@ namespace YearGridWidget
             {
                 for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    // Capture base snapshot (last commit synced by this device) for 3-way merge
-                    Dictionary<string, ActivityEntry> baseEntries = null;
-                    string baseJson, baseErr;
-                    if (RunGit(gitBackupDir, "show HEAD:activity.json", 10000, out baseJson, out baseErr))
-                    {
-                        Dictionary<string, ActivityEntry> bParsed;
-                        Dictionary<string, object> bExtras;
-                        string bParseErr;
-                        if (ActivityStore.ParseJsonText(baseJson, out bParsed, out bExtras, out bParseErr))
-                        {
-                            baseEntries = bParsed;
-                        }
-                    }
-
                     if (!RunGit(gitBackupDir, "fetch", 20000, out o, out e))
                     {
                         error = "git fetch: " + (string.IsNullOrEmpty(e) ? o : e);
@@ -1640,6 +1790,20 @@ namespace YearGridWidget
 
                         if (behind > 0)
                         {
+                            // Capture base snapshot ONLY when remote is ahead (saves 1 git.exe spawn on normal pushes)
+                            Dictionary<string, ActivityEntry> baseEntries = null;
+                            string baseJson, baseErr;
+                            if (RunGit(gitBackupDir, "show HEAD:activity.json", 10000, out baseJson, out baseErr))
+                            {
+                                Dictionary<string, ActivityEntry> bParsed;
+                                Dictionary<string, object> bExtras;
+                                string bParseErr;
+                                if (ActivityStore.ParseJsonText(baseJson, out bParsed, out bExtras, out bParseErr))
+                                {
+                                    baseEntries = bParsed;
+                                }
+                            }
+
                             // First compare local vs remote via 3-way merge before rebasing
                             // (avoids unnecessary conflict failures when each PC edited different dates)
                             string remoteJson, remErr;
@@ -1726,14 +1890,18 @@ namespace YearGridWidget
                         committed = true;
                     }
 
-                    bool ahead = true;
-                    if (hasUpstream)
+                    bool ahead = committed;
+                    if (!committed && hasUpstream)
                     {
                         string aheadStr;
                         RunGit(gitBackupDir, "rev-list --count @{u}..HEAD", 10000, out aheadStr, out e);
                         int aheadCount = 0;
                         int.TryParse((aheadStr ?? "").Trim(), out aheadCount);
                         ahead = aheadCount > 0;
+                    }
+                    else if (!committed)
+                    {
+                        ahead = true;
                     }
 
                     if (!committed && !ahead)
@@ -1973,6 +2141,13 @@ namespace YearGridWidget
         private readonly SolidBrush _bTrack;
         private readonly SolidBrush _bEmpty;
         private readonly SolidBrush[] _bGreens;
+        private readonly SolidBrush _bUnlogged;
+        private readonly SolidBrush _bRest;
+        private readonly SolidBrush _bMissed;
+        private readonly Pen _pUnlogged;
+        private readonly Pen _pRest;
+        private readonly Pen _pMissed;
+        private readonly Pen[] _pGreenBorders;
         private readonly SolidBrush _bGlow1;
         private readonly SolidBrush _bGlow1Dim;
         private readonly SolidBrush _bGlow2;
@@ -1993,21 +2168,28 @@ namespace YearGridWidget
         private Font _fYearTitle, _fHeaderSub, _fClock, _fClockTz;
         private Font _fAxisLabel, _fLegend, _fProgLabel, _fProgBig, _fProgRight;
         private Font _fSubLabel, _fSubVal;
+        private float _cachedClockWidthSec = -1f;
+        private float _cachedClockWidthNoSec = -1f;
 
-        // Cached daily base canvas (Format24bppRgb: no alpha overhead)
+        // Persistent Win32 DIBSection + memory DC for fast BitBlt (zero GDI+ DrawImage overhead)
         private string _cachedKey = "";
+        private IntPtr _memDc = IntPtr.Zero;
+        private IntPtr _hDib = IntPtr.Zero;
+        private IntPtr _hOldBmp = IntPtr.Zero;
+        private IntPtr _dibBits = IntPtr.Zero;
         private Bitmap _canvas;
         private Graphics _g;
         private Bitmap _todayPatch;
         private int _todayPatchX, _todayPatchY;
         private int _lastTodayMinute = -1;
         private int _lastActivityVersion = -1;
+        private bool _lastShowTodayProg = true;
         private string _lastYearPctStr = "";
+        private string _lastYearRemStr = "";
         private int _lastYearFillPx = -1;
         private string _lastHourLabel = "";
         private readonly string[] _lastSubRight = { "", "", "" };
         private readonly int[] _lastSubFillPx = { -1, -1, -1 };
-        private bool _lastShowTodayProg = true;
         private ActivityStore _activity;
 
         // Layout metrics for dirty-rect invalidation
@@ -2026,11 +2208,18 @@ namespace YearGridWidget
         public Rectangle[] DirtySubBars { get; private set; }
         public Rectangle DirtyToday { get; private set; }
         public bool YearPctChanged { get; private set; }
+        public bool YearRemChanged { get; private set; }
         public bool YearBarChanged { get; private set; }
         public bool TodayChanged { get; private set; }
         public bool[] SubValChanged { get; private set; }
         public bool[] SubBarChanged { get; private set; }
         public Bitmap Canvas { get { return _canvas; } }
+        public IntPtr MemDc { get { return _memDc; } }
+
+        public void FlushGraphics()
+        {
+            if (_g != null) _g.Flush();
+        }
 
         public YearGridRenderer()
         {
@@ -2062,6 +2251,19 @@ namespace YearGridWidget
                 new SolidBrush(_cGreen2),
                 new SolidBrush(_cGreen3),
                 new SolidBrush(_cGreen4)
+            };
+            _bUnlogged = new SolidBrush(ColorTranslator.FromHtml("#12171e"));
+            _bRest = new SolidBrush(_cRestFill);
+            _bMissed = new SolidBrush(_cMissedFill);
+            _pUnlogged = new Pen(ColorTranslator.FromHtml("#1c222b"), 0.8f);
+            _pRest = new Pen(_cRestBorder, 0.9f);
+            _pMissed = new Pen(_cMissedBorder, 0.9f);
+            _pGreenBorders = new[]
+            {
+                new Pen(Color.FromArgb(14 + 1 * 3, 255, 255, 255), 0.9f),
+                new Pen(Color.FromArgb(14 + 2 * 3, 255, 255, 255), 0.9f),
+                new Pen(Color.FromArgb(14 + 3 * 3, 255, 255, 255), 0.9f),
+                new Pen(Color.FromArgb(14 + 4 * 3, 255, 255, 255), 0.9f)
             };
             _bGlow1 = new SolidBrush(_cGlow1);
             _bGlow1Dim = new SolidBrush(_cGlow1Dim);
@@ -2257,6 +2459,12 @@ namespace YearGridWidget
             _pEmptyBorder.Width = 1.0f * s;
             _pPassedBorder.Width = 0.8f * s;
             _pTodayBorder.Width = 1.75f * s;
+            _pUnlogged.Width = 0.8f * s;
+            _pRest.Width = 0.9f * s;
+            _pMissed.Width = 0.9f * s;
+            for (int i = 0; i < _pGreenBorders.Length; i++) _pGreenBorders[i].Width = 0.9f * s;
+            _cachedClockWidthSec = -1f;
+            _cachedClockWidthNoSec = -1f;
             _fontScale = s;
         }
 
@@ -2272,9 +2480,18 @@ namespace YearGridWidget
             if (_todayPatch != null) { _todayPatch.Dispose(); _todayPatch = null; }
             if (_g != null) { _g.Dispose(); _g = null; }
             if (_canvas != null) { _canvas.Dispose(); _canvas = null; }
+            if (_memDc != IntPtr.Zero)
+            {
+                if (_hOldBmp != IntPtr.Zero) { Native.SelectObject(_memDc, _hOldBmp); _hOldBmp = IntPtr.Zero; }
+                if (_hDib != IntPtr.Zero) { Native.DeleteObject(_hDib); _hDib = IntPtr.Zero; }
+                Native.DeleteDC(_memDc);
+                _memDc = IntPtr.Zero;
+            }
+            _dibBits = IntPtr.Zero;
             _cachedKey = "";
             _lastTodayMinute = -1;
             _lastYearPctStr = "";
+            _lastYearRemStr = "";
             _lastYearFillPx = -1;
             _lastHourLabel = "";
             for (int i = 0; i < 3; i++) { _lastSubRight[i] = ""; _lastSubFillPx[i] = -1; }
@@ -2382,7 +2599,32 @@ namespace YearGridWidget
             _contentX = (width - _cardW) / 2f;
             _headerY = blockY;
 
-            _canvas = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+            // Persistent top-down 32bpp DIBSection: GDI+ draws directly into memory,
+            // and OnPaint uses native Win32 BitBlt with zero format conversion or copy.
+            var bmi = new Native.BITMAPINFO();
+            bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height; // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = 0; // BI_RGB
+
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            _memDc = Native.CreateCompatibleDC(screenDc);
+            _hDib = Native.CreateDIBSection(screenDc, ref bmi, 0, out _dibBits, IntPtr.Zero, 0);
+            Native.ReleaseDC(IntPtr.Zero, screenDc);
+
+            if (_memDc != IntPtr.Zero && _hDib != IntPtr.Zero && _dibBits != IntPtr.Zero)
+            {
+                _hOldBmp = Native.SelectObject(_memDc, _hDib);
+                _canvas = new Bitmap(width, height, width * 4, PixelFormat.Format32bppRgb, _dibBits);
+            }
+            else
+            {
+                if (_hDib != IntPtr.Zero) { Native.DeleteObject(_hDib); _hDib = IntPtr.Zero; }
+                if (_memDc != IntPtr.Zero) { Native.DeleteDC(_memDc); _memDc = IntPtr.Zero; }
+                _canvas = new Bitmap(width, height, PixelFormat.Format32bppRgb);
+            }
             _g = Graphics.FromImage(_canvas);
             _g.SmoothingMode = SmoothingMode.AntiAlias;
             _g.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -2455,26 +2697,18 @@ namespace YearGridWidget
                         int ratedLevel;
                         if (_activity != null && _activity.TryGetLevel(date, out ratedLevel))
                         {
-                            Color fillCol = ColorForLevel(ratedLevel);
-                            Color borderCol = ratedLevel == ActivityStore.LevelRest
-                                ? _cRestBorder
-                                : (ratedLevel == ActivityStore.LevelMissed ? _cMissedBorder : Color.FromArgb(14 + ratedLevel * 3, 255, 255, 255));
-                            using (var b = new SolidBrush(fillCol))
-                            using (var p = new Pen(borderCol, 0.9f * s))
-                            {
-                                _g.FillPath(b, cellPath);
-                                _g.DrawPath(p, cellPath);
-                            }
+                            SolidBrush b = ratedLevel == ActivityStore.LevelRest ? _bRest
+                                : (ratedLevel == ActivityStore.LevelMissed ? _bMissed : _bGreens[ratedLevel - 1]);
+                            Pen p = ratedLevel == ActivityStore.LevelRest ? _pRest
+                                : (ratedLevel == ActivityStore.LevelMissed ? _pMissed : _pGreenBorders[ratedLevel - 1]);
+                            _g.FillPath(b, cellPath);
+                            _g.DrawPath(p, cellPath);
                         }
                         else
                         {
                             // Unlogged past day: faint dull dark so only logged days light up
-                            using (var b = new SolidBrush(ColorTranslator.FromHtml("#12171e")))
-                            using (var p = new Pen(ColorTranslator.FromHtml("#1c222b"), 0.8f * s))
-                            {
-                                _g.FillPath(b, cellPath);
-                                _g.DrawPath(p, cellPath);
-                            }
+                            _g.FillPath(_bUnlogged, cellPath);
+                            _g.DrawPath(_pUnlogged, cellPath);
                         }
                     }
                     else if (date == todayDate)
@@ -2496,7 +2730,7 @@ namespace YearGridWidget
             _todayPatchY = Math.Max(0, (int)Math.Floor(_todayRect.Y) - pad);
             int pw = Math.Min(width - _todayPatchX, (int)Math.Ceiling(_todayRect.Width) + pad * 2 + 1);
             int ph = Math.Min(height - _todayPatchY, (int)Math.Ceiling(_todayRect.Height) + pad * 2 + 1);
-            _todayPatch = _canvas.Clone(new Rectangle(_todayPatchX, _todayPatchY, pw, ph), PixelFormat.Format24bppRgb);
+            _todayPatch = _canvas.Clone(new Rectangle(_todayPatchX, _todayPatchY, pw, ph), PixelFormat.Format32bppRgb);
             DirtyToday = new Rectangle(_todayPatchX, _todayPatchY, pw, ph);
 
             // Summary + Legend
@@ -2636,6 +2870,7 @@ namespace YearGridWidget
             TimeSpan hourRem = hourEnd - now;
 
             YearPctChanged = false;
+            YearRemChanged = false;
             YearBarChanged = false;
             TodayChanged = false;
 
@@ -2645,7 +2880,17 @@ namespace YearGridWidget
             string clockStr = showSeconds
                 ? now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
                 : now.ToString("HH:mm", CultureInfo.InvariantCulture);
-            float clockW = _g.MeasureString(clockStr, _fClock).Width;
+            float clockW;
+            if (showSeconds)
+            {
+                if (_cachedClockWidthSec < 0f) _cachedClockWidthSec = _g.MeasureString("88:88:88", _fClock).Width;
+                clockW = _cachedClockWidthSec;
+            }
+            else
+            {
+                if (_cachedClockWidthNoSec < 0f) _cachedClockWidthNoSec = _g.MeasureString("88:88", _fClock).Width;
+                clockW = _cachedClockWidthNoSec;
+            }
             _g.DrawString(clockStr, _fClock, _bPrimary, _clockRightR + 4f * s, _headerY + 6f * s, _sfRight);
 
             float dotR = 4.0f * s;
@@ -2749,8 +2994,14 @@ namespace YearGridWidget
                 YearPctChanged = true;
             }
 
-            _g.FillRectangle(_bBg, DirtyYearRem);
-            _g.DrawString(FormatRemaining(yearRem, showSeconds), _fProgRight, _bPrimary, _contentX + _cardW, _progY + 4.5f * s, _sfRight);
+            string yearRemStr = FormatRemaining(yearRem, showSeconds);
+            if (forceAll || yearRemStr != _lastYearRemStr)
+            {
+                _g.FillRectangle(_bBg, DirtyYearRem);
+                _g.DrawString(yearRemStr, _fProgRight, _bPrimary, _contentX + _cardW, _progY + 4.5f * s, _sfRight);
+                _lastYearRemStr = yearRemStr;
+                YearRemChanged = true;
+            }
 
             float fillW = (float)(_cardW * (yearPct / 100.0));
             int fillPx = (int)Math.Round(fillW);
@@ -2844,6 +3095,9 @@ namespace YearGridWidget
             _bBg.Dispose(); _bPrimary.Dispose(); _bMuted.Dispose(); _bDim.Dispose();
             _bAccent.Dispose(); _bTrack.Dispose(); _bEmpty.Dispose();
             foreach (var b in _bGreens) b.Dispose();
+            _bUnlogged.Dispose(); _bRest.Dispose(); _bMissed.Dispose();
+            _pUnlogged.Dispose(); _pRest.Dispose(); _pMissed.Dispose();
+            foreach (var p in _pGreenBorders) p.Dispose();
             _bGlow1.Dispose(); _bGlow1Dim.Dispose(); _bGlow2.Dispose();
             _pCardBorder.Dispose(); _pTrackBorder.Dispose(); _pEmptyBorder.Dispose();
             _pPassedBorder.Dispose(); _pTodayBorder.Dispose();
@@ -2969,7 +3223,9 @@ namespace YearGridWidget
         private bool _suspended = false;
         private bool _attached = false;
         private bool _backupBusy = false;
+        private bool _needsPaintWhenUncovered = false;
         private int _lastMinute = -1;
+        private readonly List<Rectangle> _pendingDirtyRects = new List<Rectangle>(8);
         private bool? _iconRatedState = null;
         private Size _screenSize = Size.Empty;
         private Icon _trayIcon;
@@ -3211,19 +3467,47 @@ namespace YearGridWidget
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            IntPtr memDc = _renderer.MemDc;
+            if (memDc != IntPtr.Zero)
+            {
+                IntPtr dstDc = e.Graphics.GetHdc();
+                try
+                {
+                    if (_pendingDirtyRects.Count > 0)
+                    {
+                        for (int i = 0; i < _pendingDirtyRects.Count; i++)
+                        {
+                            Rectangle r = _pendingDirtyRects[i];
+                            if (r.Width > 0 && r.Height > 0)
+                                Native.BitBlt(dstDc, r.X, r.Y, r.Width, r.Height, memDc, r.X, r.Y, Native.SRCCOPY);
+                        }
+                    }
+                    else
+                    {
+                        Rectangle clip = e.ClipRectangle;
+                        if (clip.Width > 0 && clip.Height > 0)
+                            Native.BitBlt(dstDc, clip.X, clip.Y, clip.Width, clip.Height, memDc, clip.X, clip.Y, Native.SRCCOPY);
+                    }
+                }
+                finally
+                {
+                    e.Graphics.ReleaseHdc(dstDc);
+                }
+                return;
+            }
+
             Bitmap bmp = _renderer.Canvas;
             if (bmp == null)
             {
                 e.Graphics.Clear(BackColor);
                 return;
             }
-            Rectangle clip = e.ClipRectangle;
-            if (clip.Width <= 0 || clip.Height <= 0) return;
-            // Fast 1:1 integer pixel blit (no alpha blending or resampling)
+            Rectangle c = e.ClipRectangle;
+            if (c.Width <= 0 || c.Height <= 0) return;
             e.Graphics.CompositingMode = CompositingMode.SourceCopy;
             e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
             e.Graphics.PixelOffsetMode = PixelOffsetMode.None;
-            e.Graphics.DrawImage(bmp, clip, clip, GraphicsUnit.Pixel);
+            e.Graphics.DrawImage(bmp, c, c, GraphicsUnit.Pixel);
         }
 
         private void AttachToDesktop()
@@ -3277,15 +3561,59 @@ namespace YearGridWidget
 
             if (Native.IsDesktopVisible())
             {
-                RenderAndInvalidate(false);
+                DateTime now = DateTime.Now;
+                bool minuteChanged = now.Minute != _lastMinute;
+                if (_screenSize.IsEmpty) _screenSize = Native.GetPhysicalPrimarySize();
+
+                if (Native.IsPrimaryDesktopCovered(_screenSize))
+                {
+                    // Skip all GDI+ drawing & DWM commits while obscured by a maximized window,
+                    // while keeping 1-minute reminders and external file reloads active.
+                    if (minuteChanged)
+                    {
+                        if (_activity.ReloadIfChanged())
+                        {
+                            _needsPaintWhenUncovered = true;
+                            RefreshOpenPopups();
+                        }
+                        CheckReminders(now);
+                        _lastMinute = now.Minute;
+                    }
+                    _needsPaintWhenUncovered = true;
+                }
+                else
+                {
+                    bool force = _needsPaintWhenUncovered;
+                    _needsPaintWhenUncovered = false;
+                    RenderAndInvalidate(force);
+                }
             }
             ScheduleNextTick();
         }
 
-        private void FlushRect(Rectangle r)
+        private void FlushDirtyRects(List<Rectangle> rects)
         {
-            Invalidate(r);
-            Update();
+            if (rects.Count == 0) return;
+            IntPtr combined = IntPtr.Zero;
+            try
+            {
+                Rectangle r0 = rects[0];
+                combined = Native.CreateRectRgn(r0.Left, r0.Top, r0.Right, r0.Bottom);
+                for (int i = 1; i < rects.Count; i++)
+                {
+                    Rectangle r = rects[i];
+                    IntPtr part = Native.CreateRectRgn(r.Left, r.Top, r.Right, r.Bottom);
+                    Native.CombineRgn(combined, combined, part, Native.RGN_OR);
+                    Native.DeleteObject(part);
+                }
+                Native.InvalidateRgn(Handle, combined, false);
+                Update();
+            }
+            finally
+            {
+                if (combined != IntPtr.Zero) Native.DeleteObject(combined);
+                _pendingDirtyRects.Clear();
+            }
         }
 
         private void RenderAndInvalidate(bool full)
@@ -3304,31 +3632,34 @@ namespace YearGridWidget
             if (_screenSize.IsEmpty) _screenSize = Native.GetPhysicalPrimarySize();
             bool showSeconds = ShouldUseSeconds();
             bool rebuilt = _renderer.Update(now, _screenSize.Width, _screenSize.Height, showSeconds);
+            _renderer.FlushGraphics();
 
             if (full || rebuilt)
             {
+                _pendingDirtyRects.Clear();
                 Invalidate();
                 UpdateTrayBadgeAndTooltip();
-                if (rebuilt) Native.TrimMemory();
             }
             else
             {
-                // Flush each tiny dirty rect separately so Windows doesn't merge them
-                // into one giant bounding rectangle spanning the entire 365-cell grid.
-                FlushRect(_renderer.DirtyClock);
-                if (_renderer.YearPctChanged) FlushRect(_renderer.DirtyYearPct);
-                FlushRect(_renderer.DirtyYearRem);
-                if (_renderer.YearBarChanged) FlushRect(_renderer.DirtyYearBar);
+                // Combine all tiny changed rects into one Win32 HRGN so Windows executes
+                // a single WM_PAINT + single DWM commit per tick instead of 5 separate paints.
+                _pendingDirtyRects.Clear();
+                _pendingDirtyRects.Add(_renderer.DirtyClock);
+                if (_renderer.YearPctChanged) _pendingDirtyRects.Add(_renderer.DirtyYearPct);
+                if (_renderer.YearRemChanged) _pendingDirtyRects.Add(_renderer.DirtyYearRem);
+                if (_renderer.YearBarChanged) _pendingDirtyRects.Add(_renderer.DirtyYearBar);
                 for (int i = 0; i < 3; i++)
                 {
-                    if (_renderer.SubValChanged[i]) FlushRect(_renderer.DirtySubVals[i]);
-                    if (_renderer.SubBarChanged[i]) FlushRect(_renderer.DirtySubBars[i]);
+                    if (_renderer.SubValChanged[i]) _pendingDirtyRects.Add(_renderer.DirtySubVals[i]);
+                    if (_renderer.SubBarChanged[i]) _pendingDirtyRects.Add(_renderer.DirtySubBars[i]);
                 }
                 if (_renderer.TodayChanged)
                 {
-                    FlushRect(_renderer.DirtyToday);
+                    _pendingDirtyRects.Add(_renderer.DirtyToday);
                     UpdateTrayBadgeAndTooltip();
                 }
+                FlushDirtyRects(_pendingDirtyRects);
             }
             _lastMinute = now.Minute;
         }
@@ -4158,6 +4489,7 @@ namespace YearGridWidget
                 _tray.Dispose();
                 if (_trayIcon != null) _trayIcon.Dispose();
                 _renderer.Dispose();
+                UiTheme.DisposeSharedResources();
                 try
                 {
                     IntPtr progman = Native.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null);

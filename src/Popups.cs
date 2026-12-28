@@ -11,7 +11,6 @@ namespace YearGridWidget
     sealed class QuickRateForm : Form
     {
         private readonly float _s;
-        private readonly Icon _appIcon;
         private readonly ActivityStore _store;
         private readonly Action<DateTime, int?, string> _onSave;
         private readonly DateTime _maxDate;
@@ -50,8 +49,7 @@ namespace YearGridWidget
 
             AutoScaleMode = AutoScaleMode.None;
             Text = "Quick Rate & Note";
-            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
-            Icon = _appIcon;
+            Icon = UiTheme.GetSharedAppIcon();
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -351,7 +349,6 @@ namespace YearGridWidget
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _appIcon != null) _appIcon.Dispose();
             base.Dispose(disposing);
         }
     }
@@ -368,7 +365,6 @@ namespace YearGridWidget
     sealed class CalendarForm : Form
     {
         private readonly float _s;
-        private readonly Icon _appIcon;
         private readonly ActivityStore _store;
         private readonly Action<DateTime, int?, string> _onSave;
         private readonly Action<DateTime> _onOpenQuickRate;
@@ -378,6 +374,10 @@ namespace YearGridWidget
         private DateTime _selectedDate;
         private DateTime? _hoveredDate;
         private readonly List<DayCell> _cells = new List<DayCell>();
+        private readonly Dictionary<DateTime, RectangleF> _cellRects = new Dictionary<DateTime, RectangleF>();
+        private Bitmap _gridCache;
+        private string _gridCacheKey = "";
+        private float _cachedCellRadius = 2f;
 
         private readonly Panel _topBar;
         private readonly DarkActionButton _btnPrevYear;
@@ -435,8 +435,7 @@ namespace YearGridWidget
 
             AutoScaleMode = AutoScaleMode.None;
             Text = "Year Grid — Calendar & History";
-            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
-            Icon = _appIcon;
+            Icon = UiTheme.GetSharedAppIcon();
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(S(960), S(520));
             ClientSize = new Size(S(1060), S(560));
@@ -608,9 +607,10 @@ namespace YearGridWidget
             {
                 if (_hoveredDate.HasValue)
                 {
+                    DateTime? prevHover = _hoveredDate;
                     _hoveredDate = null;
                     _lblHover.Text = "Click any past day or Today to backfill rating & note · Double-click to open Quick Rate popup";
-                    _gridPanel.Invalidate();
+                    InvalidateGridCell(prevHover);
                 }
             };
             _gridPanel.MouseClick += OnGridMouseClick;
@@ -767,178 +767,233 @@ namespace YearGridWidget
             RefreshData();
         }
 
+        private void InvalidateGridCell(DateTime? dt)
+        {
+            if (!dt.HasValue) return;
+            RectangleF rect;
+            if (_cellRects.TryGetValue(dt.Value, out rect))
+            {
+                int pad = Math.Max(3, S(4));
+                _gridPanel.Invalidate(Rectangle.Ceiling(new RectangleF(rect.X - pad, rect.Y - pad, rect.Width + pad * 2, rect.Height + pad * 2)));
+            }
+        }
+
+        private void EnsureGridCache(int w, int h, DateTime today)
+        {
+            string key = string.Format(CultureInfo.InvariantCulture, "{0}|{1}x{2}|v{3}|{4:yyyy-MM-dd}", _year, w, h, _store.Version, today);
+            if (_gridCache != null && _gridCacheKey == key) return;
+
+            if (_gridCache != null) { _gridCache.Dispose(); _gridCache = null; }
+            _gridCache = new Bitmap(Math.Max(1, w), Math.Max(1, h), System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            _gridCacheKey = key;
+
+            using (var g = Graphics.FromImage(_gridCache))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                g.Clear(UiTheme.Bg);
+
+                DateTime yearStart = new DateTime(_year, 1, 1);
+                DateTime yearEnd = new DateTime(_year + 1, 1, 1);
+                int daysInYear = (yearEnd - yearStart).Days;
+                int firstDow = (int)yearStart.DayOfWeek;
+                int totalCols = (firstDow + (daysInYear - 1)) / 7 + 1;
+
+                float padX = 20f * _s;
+                float dayLabelW = 42f * _s;
+                float monthLabelH = 24f * _s;
+                float legendH = 26f * _s;
+                float cardPadX = 20f * _s;
+                float cardPadY = 16f * _s;
+
+                float availW = Math.Max(200f, w - padX * 2f - cardPadX * 2f - dayLabelW);
+                float availH = Math.Max(80f, h - 18f * _s - cardPadY * 2f - monthLabelH - legendH);
+
+                float ratioGap = 0.27f;
+                float stepW = availW / (totalCols - ratioGap);
+                float stepH = availH / (7f - ratioGap);
+                float cellStep = Math.Max(6f * _s, Math.Min(26f * _s, Math.Min(stepW, stepH)));
+                float cellGap = cellStep * ratioGap / (1f + ratioGap);
+                float cellSize = cellStep - cellGap;
+                float radius = Math.Max(1.5f, cellSize * 0.19f);
+                _cachedCellRadius = radius;
+
+                float gridW = totalCols * cellStep - cellGap;
+                float gridH = 7f * cellStep - cellGap;
+                float cardW = cardPadX * 2f + dayLabelW + gridW;
+                float cardH = cardPadY * 2f + monthLabelH + gridH + legendH + 8f * _s;
+                float cardX = (w - cardW) / 2f;
+                float cardY = Math.Max(6f * _s, (h - cardH) / 2f);
+
+                using (var cardPath = UiTheme.RoundedRect(cardX, cardY, cardW, cardH, 10f * _s))
+                using (var cardPen = new Pen(UiTheme.CardBorder, Math.Max(1f, 1.2f * _s)))
+                {
+                    g.DrawPath(cardPen, cardPath);
+                }
+
+                float gridX = cardX + cardPadX + dayLabelW;
+                float gridY = cardY + cardPadY + monthLabelH;
+
+                using (var fAxis = UiTheme.PxFont("Segoe UI", 12f, _s, FontStyle.Regular))
+                using (var bMuted = new SolidBrush(UiTheme.TextMuted))
+                using (var sfMidLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
+                {
+                    int[] labelRows = { 1, 3, 5 };
+                    string[] labelNames = { "Mon", "Wed", "Fri" };
+                    for (int i = 0; i < 3; i++)
+                    {
+                        float ly = gridY + labelRows[i] * cellStep + cellSize / 2f;
+                        g.DrawString(labelNames[i], fAxis, bMuted, cardX + cardPadX, ly, sfMidLeft);
+                    }
+
+                    float lastRight = -9999f;
+                    for (int m = 1; m <= 12; m++)
+                    {
+                        var ms = new DateTime(_year, m, 1);
+                        int col = (firstDow + (ms - yearStart).Days) / 7;
+                        float mx = gridX + col * cellStep;
+                        string mTxt = ms.ToString("MMM", CultureInfo.InvariantCulture);
+                        if (mx > lastRight + 8f * _s)
+                        {
+                            g.DrawString(mTxt, fAxis, bMuted, mx, cardY + cardPadY);
+                            lastRight = mx + g.MeasureString(mTxt, fAxis).Width;
+                        }
+                    }
+                }
+
+                _cells.Clear();
+                _cellRects.Clear();
+                var fillBrushes = new Dictionary<int, SolidBrush>();
+                var borderPens = new Dictionary<int, Pen>();
+                int[] allLevels = { ActivityStore.LevelRest, ActivityStore.LevelMissed, ActivityStore.LevelLow, ActivityStore.LevelGood, ActivityStore.LevelDeep, ActivityStore.LevelPeak };
+                for (int i = 0; i < allLevels.Length; i++)
+                {
+                    int lvl = allLevels[i];
+                    fillBrushes[lvl] = new SolidBrush(UiTheme.ColorForLevel(lvl));
+                    borderPens[lvl] = new Pen(UiTheme.BorderForLevel(lvl), Math.Max(0.8f, 0.9f * _s));
+                }
+                using (var bUnlogged = new SolidBrush(UiTheme.UnloggedPastFill))
+                using (var pUnlogged = new Pen(UiTheme.UnloggedPastBorder, Math.Max(0.8f, 0.9f * _s)))
+                using (var bEmpty = new SolidBrush(UiTheme.EmptyFill))
+                using (var pEmpty = new Pen(UiTheme.EmptyBorder, Math.Max(0.8f, 0.9f * _s)))
+                using (var bDotLight = new SolidBrush(UiTheme.TextPrimary))
+                using (var bDotDark = new SolidBrush(ColorTranslator.FromHtml("#0b120e")))
+                {
+                    for (int d = 0; d < daysInYear; d++)
+                    {
+                        DateTime dt = yearStart.AddDays(d);
+                        int col = (firstDow + d) / 7;
+                        int row = (firstDow + d) % 7;
+                        float cx = gridX + col * cellStep;
+                        float cy = gridY + row * cellStep;
+                        var rect = new RectangleF(cx, cy, cellSize, cellSize);
+
+                        _cells.Add(new DayCell { Date = dt, Rect = rect, IsFuture = dt > today });
+                        _cellRects[dt] = rect;
+
+                        ActivityEntry entry;
+                        bool hasEntry = _store.TryGetEntry(dt, out entry);
+                        using (var p = UiTheme.RoundedRect(cx, cy, cellSize, cellSize, radius))
+                        {
+                            if (hasEntry)
+                            {
+                                g.FillPath(fillBrushes[entry.Level], p);
+                                g.DrawPath(borderPens[entry.Level], p);
+                            }
+                            else if (dt < today)
+                            {
+                                g.FillPath(bUnlogged, p);
+                                g.DrawPath(pUnlogged, p);
+                            }
+                            else
+                            {
+                                g.FillPath(bEmpty, p);
+                                g.DrawPath(pEmpty, p);
+                            }
+                        }
+
+                        if (hasEntry && !string.IsNullOrWhiteSpace(entry.Note) && cellSize >= 9f * _s)
+                        {
+                            float dr = Math.Max(2.5f * _s, cellSize * 0.23f);
+                            g.FillEllipse(
+                                entry.Level == ActivityStore.LevelPeak ? bDotDark : bDotLight,
+                                cx + cellSize - dr - 1.5f * _s,
+                                cy + 1.5f * _s,
+                                dr, dr);
+                        }
+                    }
+
+                    // Legend row
+                    float lyRow = gridY + gridH + 14f * _s;
+                    using (var fLeg = UiTheme.PxFont("Consolas", 11.5f, _s, FontStyle.Regular))
+                    using (var bDim = new SolidBrush(UiTheme.TextDim))
+                    {
+                        g.DrawString("● Dot indicates day has a note", fLeg, bDim, gridX, lyRow);
+
+                        float lCell = 12f * _s, lGap = 4f * _s, cursor = gridX + gridW;
+                        int[] seq = { ActivityStore.LevelPeak, ActivityStore.LevelDeep, ActivityStore.LevelGood, ActivityStore.LevelLow, ActivityStore.LevelMissed, ActivityStore.LevelRest };
+                        foreach (int lvl in seq)
+                        {
+                            cursor -= lCell;
+                            using (var sp = UiTheme.RoundedRect(cursor, lyRow + 1.5f * _s, lCell, lCell, 2f * _s))
+                            {
+                                g.FillPath(fillBrushes[lvl], sp);
+                                g.DrawPath(borderPens[lvl], sp);
+                            }
+                            cursor -= lGap;
+                        }
+                        string legLbl = "Rest / 0–4 ";
+                        float lw = g.MeasureString(legLbl, fLeg).Width;
+                        g.DrawString(legLbl, fLeg, bDim, cursor - lw, lyRow);
+                    }
+                }
+                foreach (var b in fillBrushes.Values) b.Dispose();
+                foreach (var p in borderPens.Values) p.Dispose();
+            }
+        }
+
+        private void DrawCellOutline(Graphics g, DateTime dt, Color color, float width)
+        {
+            RectangleF rect;
+            if (!_cellRects.TryGetValue(dt, out rect)) return;
+            using (var p = UiTheme.RoundedRect(rect.X, rect.Y, rect.Width, rect.Height, _cachedCellRadius))
+            using (var pen = new Pen(color, width))
+            {
+                g.DrawPath(pen, p);
+            }
+        }
+
         private void OnGridPaint(object sender, PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            g.Clear(UiTheme.Bg);
-
             int w = _gridPanel.ClientSize.Width;
             int h = _gridPanel.ClientSize.Height;
-            DateTime yearStart = new DateTime(_year, 1, 1);
-            DateTime yearEnd = new DateTime(_year + 1, 1, 1);
-            int daysInYear = (yearEnd - yearStart).Days;
-            int firstDow = (int)yearStart.DayOfWeek;
-            int totalCols = (firstDow + (daysInYear - 1)) / 7 + 1;
+            if (w <= 0 || h <= 0) return;
+
             DateTime today = DateTime.Now.Date;
+            EnsureGridCache(w, h, today);
 
-            float padX = 20f * _s;
-            float dayLabelW = 42f * _s;
-            float monthLabelH = 24f * _s;
-            float legendH = 26f * _s;
-            float cardPadX = 20f * _s;
-            float cardPadY = 16f * _s;
+            Graphics g = e.Graphics;
+            Rectangle clip = e.ClipRectangle;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.None;
+            g.DrawImage(_gridCache, clip, clip, GraphicsUnit.Pixel);
 
-            float availW = Math.Max(200f, w - padX * 2f - cardPadX * 2f - dayLabelW);
-            float availH = Math.Max(80f, h - 18f * _s - cardPadY * 2f - monthLabelH - legendH);
+            g.CompositingMode = CompositingMode.SourceOver;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.Default;
 
-            float ratioGap = 0.27f;
-            float stepW = availW / (totalCols - ratioGap);
-            float stepH = availH / (7f - ratioGap);
-            float cellStep = Math.Max(6f * _s, Math.Min(26f * _s, Math.Min(stepW, stepH)));
-            float cellGap = cellStep * ratioGap / (1f + ratioGap);
-            float cellSize = cellStep - cellGap;
-            float radius = Math.Max(1.5f, cellSize * 0.19f);
-
-            float gridW = totalCols * cellStep - cellGap;
-            float gridH = 7f * cellStep - cellGap;
-            float cardW = cardPadX * 2f + dayLabelW + gridW;
-            float cardH = cardPadY * 2f + monthLabelH + gridH + legendH + 8f * _s;
-            float cardX = (w - cardW) / 2f;
-            float cardY = Math.Max(6f * _s, (h - cardH) / 2f);
-
-            using (var cardPath = UiTheme.RoundedRect(cardX, cardY, cardW, cardH, 10f * _s))
-            using (var cardPen = new Pen(UiTheme.CardBorder, Math.Max(1f, 1.2f * _s)))
+            if (today.Year == _year && today != _selectedDate && (!_hoveredDate.HasValue || today != _hoveredDate.Value))
             {
-                g.DrawPath(cardPen, cardPath);
+                DrawCellOutline(g, today, UiTheme.Accent, Math.Max(1.2f, 1.4f * _s));
             }
-
-            float gridX = cardX + cardPadX + dayLabelW;
-            float gridY = cardY + cardPadY + monthLabelH;
-
-            using (var fAxis = UiTheme.PxFont("Segoe UI", 12f, _s, FontStyle.Regular))
-            using (var bMuted = new SolidBrush(UiTheme.TextMuted))
-            using (var sfMidLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
+            if (_hoveredDate.HasValue && _hoveredDate.Value != _selectedDate)
             {
-                int[] labelRows = { 1, 3, 5 };
-                string[] labelNames = { "Mon", "Wed", "Fri" };
-                for (int i = 0; i < 3; i++)
-                {
-                    float ly = gridY + labelRows[i] * cellStep + cellSize / 2f;
-                    g.DrawString(labelNames[i], fAxis, bMuted, cardX + cardPadX, ly, sfMidLeft);
-                }
-
-                float lastRight = -9999f;
-                for (int m = 1; m <= 12; m++)
-                {
-                    var ms = new DateTime(_year, m, 1);
-                    int col = (firstDow + (ms - yearStart).Days) / 7;
-                    float mx = gridX + col * cellStep;
-                    string mTxt = ms.ToString("MMM", CultureInfo.InvariantCulture);
-                    if (mx > lastRight + 8f * _s)
-                    {
-                        g.DrawString(mTxt, fAxis, bMuted, mx, cardY + cardPadY);
-                        lastRight = mx + g.MeasureString(mTxt, fAxis).Width;
-                    }
-                }
+                DrawCellOutline(g, _hoveredDate.Value, UiTheme.Info, Math.Max(1.4f, 1.6f * _s));
             }
-
-            _cells.Clear();
-            for (int d = 0; d < daysInYear; d++)
+            if (_selectedDate.Year == _year)
             {
-                DateTime dt = yearStart.AddDays(d);
-                int col = (firstDow + d) / 7;
-                int row = (firstDow + d) % 7;
-                float cx = gridX + col * cellStep;
-                float cy = gridY + row * cellStep;
-                bool isFuture = dt > today;
-
-                _cells.Add(new DayCell
-                {
-                    Date = dt,
-                    Rect = new RectangleF(cx, cy, cellSize, cellSize),
-                    IsFuture = isFuture
-                });
-
-                ActivityEntry entry;
-                bool hasEntry = _store.TryGetEntry(dt, out entry);
-                Color fill, border;
-                if (hasEntry)
-                {
-                    fill = UiTheme.ColorForLevel(entry.Level);
-                    border = UiTheme.BorderForLevel(entry.Level);
-                }
-                else if (dt < today)
-                {
-                    fill = UiTheme.UnloggedPastFill;
-                    border = UiTheme.UnloggedPastBorder;
-                }
-                else
-                {
-                    fill = UiTheme.EmptyFill;
-                    border = UiTheme.EmptyBorder;
-                }
-
-                using (var p = UiTheme.RoundedRect(cx, cy, cellSize, cellSize, radius))
-                using (var b = new SolidBrush(fill))
-                using (var pen = new Pen(border, Math.Max(0.8f, 0.9f * _s)))
-                {
-                    g.FillPath(b, p);
-                    g.DrawPath(pen, p);
-
-                    if (dt == _selectedDate)
-                    {
-                        using (var selPen = new Pen(UiTheme.TextPrimary, Math.Max(1.8f, 2.0f * _s)))
-                            g.DrawPath(selPen, p);
-                    }
-                    else if (_hoveredDate.HasValue && dt == _hoveredDate.Value)
-                    {
-                        using (var hovPen = new Pen(UiTheme.Info, Math.Max(1.4f, 1.6f * _s)))
-                            g.DrawPath(hovPen, p);
-                    }
-                    else if (dt == today)
-                    {
-                        using (var tdPen = new Pen(UiTheme.Accent, Math.Max(1.2f, 1.4f * _s)))
-                            g.DrawPath(tdPen, p);
-                    }
-                }
-
-                if (hasEntry && !string.IsNullOrWhiteSpace(entry.Note) && cellSize >= 9f * _s)
-                {
-                    float dr = Math.Max(2.5f * _s, cellSize * 0.23f);
-                    float dx = cx + cellSize - dr - 1.5f * _s;
-                    float dy = cy + 1.5f * _s;
-                    Color dotCol = entry.Level == ActivityStore.LevelPeak ? ColorTranslator.FromHtml("#0b120e") : UiTheme.TextPrimary;
-                    using (var db = new SolidBrush(dotCol))
-                        g.FillEllipse(db, dx, dy, dr, dr);
-                }
-            }
-
-            // Legend row
-            float lyRow = gridY + gridH + 14f * _s;
-            using (var fLeg = UiTheme.PxFont("Consolas", 11.5f, _s, FontStyle.Regular))
-            using (var bDim = new SolidBrush(UiTheme.TextDim))
-            {
-                g.DrawString("● Dot indicates day has a note", fLeg, bDim, gridX, lyRow);
-
-                float lCell = 12f * _s, lGap = 4f * _s, cursor = gridX + gridW;
-                int[] seq = { ActivityStore.LevelPeak, ActivityStore.LevelDeep, ActivityStore.LevelGood, ActivityStore.LevelLow, ActivityStore.LevelMissed, ActivityStore.LevelRest };
-                foreach (int lvl in seq)
-                {
-                    cursor -= lCell;
-                    using (var sp = UiTheme.RoundedRect(cursor, lyRow + 1.5f * _s, lCell, lCell, 2f * _s))
-                    using (var sb = new SolidBrush(UiTheme.ColorForLevel(lvl)))
-                    using (var pen = new Pen(UiTheme.BorderForLevel(lvl), Math.Max(0.8f, 0.8f * _s)))
-                    {
-                        g.FillPath(sb, sp);
-                        g.DrawPath(pen, sp);
-                    }
-                    cursor -= lGap;
-                }
-                string legLbl = "Rest / 0–4 ";
-                float lw = g.MeasureString(legLbl, fLeg).Width;
-                g.DrawString(legLbl, fLeg, bDim, cursor - lw, lyRow);
+                DrawCellOutline(g, _selectedDate, UiTheme.TextPrimary, Math.Max(1.8f, 2.0f * _s));
             }
         }
 
@@ -964,6 +1019,7 @@ namespace YearGridWidget
                 _gridPanel.Cursor = hit.IsFuture ? Cursors.Default : Cursors.Hand;
                 if (!_hoveredDate.HasValue || _hoveredDate.Value != hit.Date)
                 {
+                    DateTime? prevHover = _hoveredDate;
                     _hoveredDate = hit.Date;
                     ActivityEntry entry;
                     bool has = _store.TryGetEntry(hit.Date, out entry);
@@ -976,7 +1032,8 @@ namespace YearGridWidget
                         notePreview = "  ·  \"" + flat + "\"";
                     }
                     _lblHover.Text = hit.Date.ToString("ddd, MMM dd, yyyy", CultureInfo.InvariantCulture) + "  —  " + tag + notePreview;
-                    _gridPanel.Invalidate();
+                    InvalidateGridCell(prevHover);
+                    InvalidateGridCell(_hoveredDate);
                 }
             }
             else
@@ -984,9 +1041,10 @@ namespace YearGridWidget
                 _gridPanel.Cursor = Cursors.Default;
                 if (_hoveredDate.HasValue)
                 {
+                    DateTime? prevHover = _hoveredDate;
                     _hoveredDate = null;
                     _lblHover.Text = "Click any past day or Today to backfill rating & note · Double-click to open Quick Rate popup";
-                    _gridPanel.Invalidate();
+                    InvalidateGridCell(prevHover);
                 }
             }
         }
@@ -995,9 +1053,11 @@ namespace YearGridWidget
         {
             DayCell hit;
             if (!TryHitCell(e.Location, out hit) || hit.IsFuture) return;
+            DateTime prevSel = _selectedDate;
             _selectedDate = hit.Date;
             UpdateInspector();
-            _gridPanel.Invalidate();
+            InvalidateGridCell(prevSel);
+            InvalidateGridCell(_selectedDate);
         }
 
         private void OnGridMouseDoubleClick(object sender, MouseEventArgs e)
@@ -1010,7 +1070,7 @@ namespace YearGridWidget
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _appIcon != null) _appIcon.Dispose();
+            if (disposing && _gridCache != null) { _gridCache.Dispose(); _gridCache = null; }
             base.Dispose(disposing);
         }
     }
@@ -1018,10 +1078,13 @@ namespace YearGridWidget
     sealed class StatsForm : Form
     {
         private readonly float _s;
-        private readonly Icon _appIcon;
         private readonly ActivityStore _store;
         private int _year;
         private bool _updatingYears;
+        private string _statsCacheKey = "";
+        private YearStats _cachedCurStats;
+        private YearStats _cachedPrevStats;
+        private List<int> _cachedYears;
         private readonly DarkActionButton _btnPrev;
         private readonly ComboBox _cmbYear;
         private readonly DarkActionButton _btnNext;
@@ -1037,8 +1100,7 @@ namespace YearGridWidget
 
             AutoScaleMode = AutoScaleMode.None;
             Text = "Year Grid — Stats & Year in Review";
-            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
-            Icon = _appIcon;
+            Icon = UiTheme.GetSharedAppIcon();
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(S(820), S(560));
             ClientSize = new Size(S(900), S(640));
@@ -1176,9 +1238,17 @@ namespace YearGridWidget
             g.Clear(UiTheme.Bg);
 
             DateTime today = DateTime.Now.Date;
-            YearStats st = _store.GetYearStats(_year, today);
-            YearStats prev = _store.GetYearStats(_year - 1, today);
-            List<int> allYears = _store.GetAvailableYears(today.Year);
+            string sKey = string.Format(CultureInfo.InvariantCulture, "{0}|{1:yyyy-MM-dd}|v{2}", _year, today, _store.Version);
+            if (_cachedCurStats == null || _statsCacheKey != sKey)
+            {
+                _cachedCurStats = _store.GetYearStats(_year, today, null);
+                _cachedPrevStats = _store.GetYearStats(_year - 1, today, _cachedCurStats.AllTimeLongestStreak);
+                _cachedYears = _store.GetAvailableYears(today.Year);
+                _statsCacheKey = sKey;
+            }
+            YearStats st = _cachedCurStats;
+            YearStats prev = _cachedPrevStats;
+            List<int> allYears = _cachedYears;
 
             float pad = 18f * _s;
             float w = _canvas.ClientSize.Width - pad * 2f;
@@ -1485,7 +1555,6 @@ namespace YearGridWidget
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _appIcon != null) _appIcon.Dispose();
             base.Dispose(disposing);
         }
     }
@@ -1493,7 +1562,6 @@ namespace YearGridWidget
     sealed class RemindersForm : Form
     {
         private readonly float _s;
-        private readonly Icon _appIcon;
         private readonly ActivityStore _store;
         private readonly Action _onSendTest;
         private readonly CheckBox _chkEnabled;
@@ -1513,8 +1581,7 @@ namespace YearGridWidget
 
             AutoScaleMode = AutoScaleMode.None;
             Text = "Reminders & Notifications";
-            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
-            Icon = _appIcon;
+            Icon = UiTheme.GetSharedAppIcon();
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -1785,7 +1852,6 @@ namespace YearGridWidget
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _appIcon != null) _appIcon.Dispose();
             base.Dispose(disposing);
         }
     }
@@ -1793,7 +1859,6 @@ namespace YearGridWidget
     sealed class MergeConflictForm : Form
     {
         private readonly float _s;
-        private readonly Icon _appIcon;
         private readonly Dictionary<string, MergeChoice> _choices = new Dictionary<string, MergeChoice>(StringComparer.Ordinal);
         private readonly RadioButton _rbMerge;
         private readonly RadioButton _rbReplace;
@@ -1885,8 +1950,7 @@ namespace YearGridWidget
 
             AutoScaleMode = AutoScaleMode.None;
             Text = "Sync & Restore — Merge Activity";
-            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
-            Icon = _appIcon;
+            Icon = UiTheme.GetSharedAppIcon();
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(S(700), S(320));
             ClientSize = new Size(S(800), plan.Conflicts.Count > 0 ? S(560) : S(280));
@@ -2152,7 +2216,6 @@ namespace YearGridWidget
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _appIcon != null) _appIcon.Dispose();
             base.Dispose(disposing);
         }
     }

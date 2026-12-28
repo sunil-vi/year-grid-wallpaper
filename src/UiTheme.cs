@@ -46,6 +46,33 @@ namespace YearGridWidget
         // Optional override for automated multi-DPI visual testing
         public static float? DpiScaleOverride { get; set; }
 
+        private static Icon _sharedAppIcon;
+        private static readonly object _iconLock = new object();
+
+        public static Icon GetSharedAppIcon()
+        {
+            lock (_iconLock)
+            {
+                if (_sharedAppIcon == null)
+                {
+                    _sharedAppIcon = CreateAppIcon(32);
+                }
+                return _sharedAppIcon;
+            }
+        }
+
+        public static void DisposeSharedResources()
+        {
+            lock (_iconLock)
+            {
+                if (_sharedAppIcon != null)
+                {
+                    _sharedAppIcon.Dispose();
+                    _sharedAppIcon = null;
+                }
+            }
+        }
+
         [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
 
@@ -471,6 +498,8 @@ namespace YearGridWidget
     {
         private readonly HashSet<string> _firedKeys = new HashSet<string>(StringComparer.Ordinal);
         private string _lastDateKey = "";
+        private string _cachedRawTimes;
+        private List<TimeSpan> _cachedSlots;
         private DateTime? _snoozeUntil;
         private int _snoozeCountToday;
 
@@ -592,7 +621,13 @@ namespace YearGridWidget
                 return true;
             }
 
-            List<TimeSpan> slots = ParseTimes(reminderTimesCsv);
+            string normalizedRaw = reminderTimesCsv ?? "";
+            if (_cachedSlots == null || !string.Equals(_cachedRawTimes, normalizedRaw, StringComparison.Ordinal))
+            {
+                _cachedRawTimes = normalizedRaw;
+                _cachedSlots = ParseTimes(normalizedRaw);
+            }
+            List<TimeSpan> slots = _cachedSlots;
             TimeSpan tod = now.TimeOfDay;
             TimeSpan window = TimeSpan.FromMinutes(15);
 
