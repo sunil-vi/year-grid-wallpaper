@@ -10,6 +10,8 @@ namespace YearGridWidget
 {
     sealed class QuickRateForm : Form
     {
+        private readonly float _s;
+        private readonly Icon _appIcon;
         private readonly ActivityStore _store;
         private readonly Action<DateTime, int?, string> _onSave;
         private readonly DateTime _maxDate;
@@ -18,9 +20,9 @@ namespace YearGridWidget
         private bool _updatingDatePicker;
 
         private readonly DateTimePicker _datePicker;
-        private readonly Button _btnPrevDay;
-        private readonly Button _btnNextDay;
-        private readonly Button[] _levelButtons;
+        private readonly DarkActionButton _btnPrevDay;
+        private readonly DarkActionButton _btnNextDay;
+        private readonly RatingTileButton[] _levelButtons;
         private readonly int[] _levelValues =
         {
             ActivityStore.LevelPeak,
@@ -32,18 +34,24 @@ namespace YearGridWidget
         };
         private readonly Label _lblStatus;
         private readonly TextBox _txtNote;
-        private readonly Button _btnClear;
-        private readonly Button _btnSave;
-        private readonly Button _btnCancel;
+        private readonly DarkActionButton _btnClear;
+        private readonly DarkActionButton _btnSave;
+        private readonly DarkActionButton _btnCancel;
+
+        private int S(float px) { return UiTheme.ScalePx(px, _s); }
 
         public QuickRateForm(ActivityStore store, DateTime initialDate, Action<DateTime, int?, string> onSave)
         {
+            _s = UiTheme.GetSystemDpiScale();
             _store = store;
             _onSave = onSave;
             _maxDate = DateTime.Now.Date;
             _selectedDate = initialDate.Date > _maxDate ? _maxDate : initialDate.Date;
 
+            AutoScaleMode = AutoScaleMode.None;
             Text = "Quick Rate & Note";
+            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
+            Icon = _appIcon;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -53,35 +61,42 @@ namespace YearGridWidget
             KeyPreview = true;
             BackColor = UiTheme.Bg;
             ForeColor = UiTheme.TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
+            Font = UiTheme.PxFont("Segoe UI", 13f, _s, FontStyle.Regular);
 
-            ClientSize = new Size(500, 344);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            AutoScaleDimensions = new SizeF(96F, 96F);
+            int pad = S(20);
+            int innerW = S(556);
+            int cw = innerW + pad * 2;
 
+            // Header row
             var lblTitle = new Label
             {
                 Text = "Log Daily Focus",
-                Location = new Point(20, 14),
-                Size = new Size(200, 26),
-                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
-                ForeColor = UiTheme.TextPrimary
+                Location = new Point(pad, S(16)),
+                Size = new Size(S(240), S(32)),
+                Font = UiTheme.PxFont("Segoe UI", 19f, _s, FontStyle.Bold),
+                ForeColor = UiTheme.TextPrimary,
+                TextAlign = ContentAlignment.MiddleLeft
             };
 
-            _btnPrevDay = UiTheme.CreateButton("‹", false, false);
-            _btnPrevDay.Location = new Point(248, 13);
-            _btnPrevDay.Size = new Size(30, 28);
-            _btnPrevDay.Click += (s, e) => SetDate(_selectedDate.AddDays(-1));
+            int dpRight = pad + innerW;
+            int navW = S(32);
+            int navH = S(30);
+            int dpW = S(186);
+
+            _btnNextDay = UiTheme.CreateButton("›", false, false, 15f, _s);
+            _btnNextDay.Location = new Point(dpRight - navW, S(17));
+            _btnNextDay.Size = new Size(navW, navH);
+            _btnNextDay.Click += (s, e) => SetDate(_selectedDate.AddDays(1));
 
             _datePicker = new DateTimePicker
             {
                 Format = DateTimePickerFormat.Custom,
-                CustomFormat = "ddd, MMM dd yyyy",
+                CustomFormat = "ddd, MMM dd, yyyy",
                 MaxDate = _maxDate,
                 Value = _selectedDate,
-                Location = new Point(282, 15),
-                Size = new Size(164, 26),
-                Font = new Font("Segoe UI", 9.5f)
+                Location = new Point(_btnNextDay.Left - S(6) - dpW, S(18)),
+                Size = new Size(dpW, S(28)),
+                Font = UiTheme.PxFont("Segoe UI", 13f, _s, FontStyle.Regular)
             };
             _datePicker.ValueChanged += (s, e) =>
             {
@@ -89,38 +104,40 @@ namespace YearGridWidget
                 SetDate(_datePicker.Value.Date);
             };
 
-            _btnNextDay = UiTheme.CreateButton("›", false, false);
-            _btnNextDay.Location = new Point(450, 13);
-            _btnNextDay.Size = new Size(30, 28);
-            _btnNextDay.Click += (s, e) => SetDate(_selectedDate.AddDays(1));
+            _btnPrevDay = UiTheme.CreateButton("‹", false, false, 15f, _s);
+            _btnPrevDay.Location = new Point(_datePicker.Left - S(6) - navW, S(17));
+            _btnPrevDay.Size = new Size(navW, navH);
+            _btnPrevDay.Click += (s, e) => SetDate(_selectedDate.AddDays(-1));
 
+            int y = S(62);
             var lblRate = new Label
             {
-                Text = "RATING  (keys 0–4, R = Rest)",
-                Location = new Point(20, 54),
-                Size = new Size(320, 18),
-                Font = new Font("Segoe UI", 7.8f, FontStyle.Bold),
-                ForeColor = UiTheme.TextMuted
+                Text = "RATING  (keys 0–4, R = Rest · Alt+key while typing)",
+                Location = new Point(pad, y),
+                Size = new Size(innerW, S(20)),
+                Font = UiTheme.PxFont("Segoe UI", 11f, _s, FontStyle.Bold),
+                ForeColor = UiTheme.TextMuted,
+                TextAlign = ContentAlignment.MiddleLeft
             };
 
-            _levelButtons = new Button[6];
-            string[] names = { "4 · Peak\n7h+", "3 · Deep\n5–6h", "2 · Good\n3–4h", "1 · Low\n1–2h", "0 · Missed\nNone", "Rest\nOff day" };
-            int bx = 20;
-            int bw = 72;
-            int bgap = 6;
+            y += S(24);
+            _levelButtons = new RatingTileButton[6];
+            string[] line1 = { "4 · Peak", "3 · Deep", "2 · Good", "1 · Low", "0 · Missed", "Rest" };
+            string[] line2 = { "7h+", "5–6h", "3–4h", "1–2h", "None", "Off day" };
+            int gap = S(8);
+            int tileW = (innerW - gap * 5) / 6;
+            int tileH = S(58);
             for (int i = 0; i < 6; i++)
             {
-                int idx = i;
                 int lvl = _levelValues[i];
-                var btn = new Button
+                var btn = new RatingTileButton
                 {
-                    Text = names[i],
-                    Location = new Point(bx + i * (bw + bgap), 76),
-                    Size = new Size(bw, 50),
-                    FlatStyle = FlatStyle.Flat,
-                    Cursor = Cursors.Hand,
-                    Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                    Tag = lvl,
+                    Level = lvl,
+                    TitleText = line1[i],
+                    SubText = line2[i],
+                    ScaleFactor = _s,
+                    Location = new Point(pad + i * (tileW + gap), y),
+                    Size = new Size(tileW, tileH),
                     TabIndex = i + 1
                 };
                 btn.Click += (s, e) =>
@@ -132,51 +149,60 @@ namespace YearGridWidget
                 Controls.Add(btn);
             }
 
+            y += tileH + S(8);
             _lblStatus = new Label
             {
                 Text = "",
-                Location = new Point(20, 132),
-                Size = new Size(460, 18),
-                Font = new Font("Segoe UI", 8.5f),
-                ForeColor = UiTheme.TextDim
+                Location = new Point(pad, y),
+                Size = new Size(innerW, S(22)),
+                Font = UiTheme.PxFont("Segoe UI", 12f, _s, FontStyle.Regular),
+                ForeColor = UiTheme.TextDim,
+                TextAlign = ContentAlignment.MiddleLeft,
+                UseMnemonic = false
             };
 
+            y += S(30);
             var lblNote = new Label
             {
                 Text = "NOTE  (optional — supports multiple lines)",
-                Location = new Point(20, 158),
-                Size = new Size(350, 18),
-                Font = new Font("Segoe UI", 7.8f, FontStyle.Bold),
-                ForeColor = UiTheme.TextMuted
+                Location = new Point(pad, y),
+                Size = new Size(innerW, S(20)),
+                Font = UiTheme.PxFont("Segoe UI", 11f, _s, FontStyle.Bold),
+                ForeColor = UiTheme.TextMuted,
+                TextAlign = ContentAlignment.MiddleLeft
             };
 
-            _txtNote = new TextBox
-            {
-                Location = new Point(20, 180),
-                Size = new Size(460, 96),
-                Multiline = true,
-                AcceptsReturn = true,
-                AcceptsTab = false,
-                ScrollBars = ScrollBars.Vertical,
-                BackColor = UiTheme.Surface,
-                ForeColor = UiTheme.TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 9.5f),
-                TabIndex = 10
-            };
+            y += S(24);
+            Panel noteWrap;
+            _txtNote = UiTheme.CreateBorderedTextBox(true, UiTheme.Surface, 13f, _s, out noteWrap);
+            noteWrap.Location = new Point(pad, y);
+            noteWrap.Size = new Size(innerW, S(112));
+            _txtNote.TabIndex = 10;
 
+            y += S(112) + S(8);
             var lblHint = new Label
             {
                 Text = "Ctrl+Enter to save  ·  Esc to close",
-                Location = new Point(20, 280),
-                Size = new Size(250, 16),
-                Font = new Font("Segoe UI", 8f),
-                ForeColor = UiTheme.TextDim
+                Location = new Point(pad, y),
+                Size = new Size(innerW, S(20)),
+                Font = UiTheme.PxFont("Segoe UI", 11.5f, _s, FontStyle.Regular),
+                ForeColor = UiTheme.TextDim,
+                TextAlign = ContentAlignment.MiddleLeft
             };
 
-            _btnClear = UiTheme.CreateButton("Clear Day", false, true);
-            _btnClear.Location = new Point(20, 302);
-            _btnClear.Size = new Size(92, 30);
+            y += S(30);
+            var footerLine = new Panel
+            {
+                Location = new Point(0, y),
+                Size = new Size(cw, Math.Max(1, S(1))),
+                BackColor = UiTheme.CardBorder
+            };
+
+            y += S(14);
+            int btnH = S(34);
+            _btnClear = UiTheme.CreateButton("Clear Day", false, true, 12.5f, _s);
+            _btnClear.Location = new Point(pad, y);
+            _btnClear.Size = new Size(S(104), btnH);
             _btnClear.Click += (s, e) =>
             {
                 _onSave(_selectedDate, null, null);
@@ -184,19 +210,21 @@ namespace YearGridWidget
                 Close();
             };
 
-            _btnCancel = UiTheme.CreateButton("Cancel", false, false);
-            _btnCancel.Location = new Point(292, 302);
-            _btnCancel.Size = new Size(88, 30);
+            _btnSave = UiTheme.CreateButton("Save", true, false, 12.5f, _s);
+            _btnSave.Location = new Point(pad + innerW - S(96), y);
+            _btnSave.Size = new Size(S(96), btnH);
+            _btnSave.Click += (s, e) => SaveAndClose();
+
+            _btnCancel = UiTheme.CreateButton("Cancel", false, false, 12.5f, _s);
+            _btnCancel.Location = new Point(_btnSave.Left - S(8) - S(92), y);
+            _btnCancel.Size = new Size(S(92), btnH);
             _btnCancel.Click += (s, e) =>
             {
                 DialogResult = DialogResult.Cancel;
                 Close();
             };
 
-            _btnSave = UiTheme.CreateButton("Save", true, false);
-            _btnSave.Location = new Point(388, 302);
-            _btnSave.Size = new Size(92, 30);
-            _btnSave.Click += (s, e) => SaveAndClose();
+            ClientSize = new Size(cw, y + btnH + pad);
 
             Controls.Add(lblTitle);
             Controls.Add(_btnPrevDay);
@@ -205,8 +233,9 @@ namespace YearGridWidget
             Controls.Add(lblRate);
             Controls.Add(_lblStatus);
             Controls.Add(lblNote);
-            Controls.Add(_txtNote);
+            Controls.Add(noteWrap);
             Controls.Add(lblHint);
+            Controls.Add(footerLine);
             Controls.Add(_btnClear);
             Controls.Add(_btnCancel);
             Controls.Add(_btnSave);
@@ -225,16 +254,15 @@ namespace YearGridWidget
         private void PositionNearCorner()
         {
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            int x = wa.Right - Width - 20;
-            int y = wa.Bottom - Height - 20;
+            int x = wa.Right - Width - S(20);
+            int y = wa.Bottom - Height - S(20);
             if (Owner != null && Owner.Visible)
             {
                 x = Owner.Left + (Owner.Width - Width) / 2;
                 y = Owner.Top + (Owner.Height - Height) / 2;
             }
-            x = Math.Max(wa.Left + 8, Math.Min(wa.Right - Width - 8, x));
-            y = Math.Max(wa.Top + 8, Math.Min(wa.Bottom - Height - 8, y));
             Location = new Point(x, y);
+            UiTheme.ClampToWorkArea(this);
         }
 
         public void SetDate(DateTime dt)
@@ -275,15 +303,8 @@ namespace YearGridWidget
         {
             for (int i = 0; i < _levelButtons.Length; i++)
             {
-                Button b = _levelButtons[i];
-                int lvl = _levelValues[i];
-                bool selected = _selectedLevel.HasValue && _selectedLevel.Value == lvl;
-                Color baseCol = UiTheme.ColorForLevel(lvl);
-                b.BackColor = selected ? baseCol : UiTheme.BlendColor(UiTheme.Surface, baseCol, 0.55f);
-                b.ForeColor = selected ? UiTheme.TextOnLevel(lvl) : UiTheme.TextPrimary;
-                b.FlatAppearance.BorderSize = selected ? 2 : 1;
-                b.FlatAppearance.BorderColor = selected ? UiTheme.TextPrimary : UiTheme.BorderForLevel(lvl);
-                b.FlatAppearance.MouseOverBackColor = UiTheme.BlendColor(baseCol, Color.White, 0.14f);
+                _levelButtons[i].IsSelected = _selectedLevel.HasValue && _selectedLevel.Value == _levelValues[i];
+                _levelButtons[i].Invalidate();
             }
             _btnSave.Enabled = _selectedLevel.HasValue;
         }
@@ -319,13 +340,19 @@ namespace YearGridWidget
             }
             if (!_txtNote.Focused || e.Alt)
             {
-                if (e.KeyCode == Keys.D4 || e.KeyCode == Keys.NumPad4) { _selectedLevel = ActivityStore.LevelPeak; UpdateLevelSelectionVisuals(); e.Handled = true; }
-                else if (e.KeyCode == Keys.D3 || e.KeyCode == Keys.NumPad3) { _selectedLevel = ActivityStore.LevelDeep; UpdateLevelSelectionVisuals(); e.Handled = true; }
-                else if (e.KeyCode == Keys.D2 || e.KeyCode == Keys.NumPad2) { _selectedLevel = ActivityStore.LevelGood; UpdateLevelSelectionVisuals(); e.Handled = true; }
-                else if (e.KeyCode == Keys.D1 || e.KeyCode == Keys.NumPad1) { _selectedLevel = ActivityStore.LevelLow; UpdateLevelSelectionVisuals(); e.Handled = true; }
-                else if (e.KeyCode == Keys.D0 || e.KeyCode == Keys.NumPad0) { _selectedLevel = ActivityStore.LevelMissed; UpdateLevelSelectionVisuals(); e.Handled = true; }
-                else if (e.KeyCode == Keys.R) { _selectedLevel = ActivityStore.LevelRest; UpdateLevelSelectionVisuals(); e.Handled = true; }
+                if (e.KeyCode == Keys.D4 || e.KeyCode == Keys.NumPad4) { _selectedLevel = ActivityStore.LevelPeak; UpdateLevelSelectionVisuals(); e.Handled = true; e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.D3 || e.KeyCode == Keys.NumPad3) { _selectedLevel = ActivityStore.LevelDeep; UpdateLevelSelectionVisuals(); e.Handled = true; e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.D2 || e.KeyCode == Keys.NumPad2) { _selectedLevel = ActivityStore.LevelGood; UpdateLevelSelectionVisuals(); e.Handled = true; e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.D1 || e.KeyCode == Keys.NumPad1) { _selectedLevel = ActivityStore.LevelLow; UpdateLevelSelectionVisuals(); e.Handled = true; e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.D0 || e.KeyCode == Keys.NumPad0) { _selectedLevel = ActivityStore.LevelMissed; UpdateLevelSelectionVisuals(); e.Handled = true; e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.R) { _selectedLevel = ActivityStore.LevelRest; UpdateLevelSelectionVisuals(); e.Handled = true; e.SuppressKeyPress = true; }
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _appIcon != null) _appIcon.Dispose();
+            base.Dispose(disposing);
         }
     }
 
@@ -340,6 +367,8 @@ namespace YearGridWidget
 
     sealed class CalendarForm : Form
     {
+        private readonly float _s;
+        private readonly Icon _appIcon;
         private readonly ActivityStore _store;
         private readonly Action<DateTime, int?, string> _onSave;
         private readonly Action<DateTime> _onOpenQuickRate;
@@ -350,17 +379,21 @@ namespace YearGridWidget
         private DateTime? _hoveredDate;
         private readonly List<DayCell> _cells = new List<DayCell>();
 
-        private readonly Button _btnPrevYear;
+        private readonly Panel _topBar;
+        private readonly DarkActionButton _btnPrevYear;
         private readonly ComboBox _cmbYear;
-        private readonly Button _btnNextYear;
+        private readonly DarkActionButton _btnNextYear;
         private readonly Label _lblSummary;
-        private readonly Button _btnStats;
+        private readonly DarkActionButton _btnStats;
         private readonly DoubleBufferedPanel _gridPanel;
         private readonly Label _lblHover;
 
+        private readonly Panel _inspector;
+        private readonly Panel _quickRow;
         private readonly Label _lblSelectedDate;
         private readonly Label _lblSelectedLevel;
-        private readonly Button[] _quickBtns;
+        private readonly Label _lblNoteCap;
+        private readonly RatingTileButton[] _quickBtns;
         private readonly int[] _quickLevels =
         {
             ActivityStore.LevelPeak,
@@ -370,10 +403,11 @@ namespace YearGridWidget
             ActivityStore.LevelMissed,
             ActivityStore.LevelRest
         };
-        private readonly Button _btnClearDay;
+        private readonly DarkActionButton _btnClearDay;
+        private readonly DarkActionButton _btnFullEdit;
+        private readonly Panel _noteWrap;
         private readonly TextBox _txtNote;
-        private readonly Button _btnSaveNote;
-        private readonly Button _btnFullEdit;
+        private readonly DarkActionButton _btnSaveNote;
         private bool _updatingYears;
 
         private struct DayCell
@@ -383,12 +417,15 @@ namespace YearGridWidget
             public bool IsFuture;
         }
 
+        private int S(float px) { return UiTheme.ScalePx(px, _s); }
+
         public CalendarForm(
             ActivityStore store,
             Action<DateTime, int?, string> onSave,
             Action<DateTime> onOpenQuickRate,
             Action<int> onOpenStats)
         {
+            _s = UiTheme.GetSystemDpiScale();
             _store = store;
             _onSave = onSave;
             _onOpenQuickRate = onOpenQuickRate;
@@ -396,39 +433,33 @@ namespace YearGridWidget
             _year = DateTime.Now.Year;
             _selectedDate = DateTime.Now.Date;
 
+            AutoScaleMode = AutoScaleMode.None;
             Text = "Year Grid — Calendar & History";
+            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
+            Icon = _appIcon;
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(880, 470);
-            ClientSize = new Size(960, 490);
+            MinimumSize = new Size(S(960), S(520));
+            ClientSize = new Size(S(1060), S(560));
             BackColor = UiTheme.Bg;
             ForeColor = UiTheme.TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            AutoScaleDimensions = new SizeF(96F, 96F);
+            Font = UiTheme.PxFont("Segoe UI", 13f, _s, FontStyle.Regular);
             KeyPreview = true;
 
-            var topBar = new Panel
+            int pad = S(20);
+
+            _topBar = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 52,
-                BackColor = UiTheme.Bg,
-                Padding = new Padding(16, 10, 16, 6)
+                Height = S(58),
+                BackColor = UiTheme.Bg
             };
 
-            _btnPrevYear = UiTheme.CreateButton("‹", false, false);
-            _btnPrevYear.Location = new Point(16, 12);
-            _btnPrevYear.Size = new Size(30, 28);
+            _btnPrevYear = UiTheme.CreateButton("‹", false, false, 15f, _s);
+            _btnPrevYear.Size = new Size(S(32), S(30));
             _btnPrevYear.Click += (s, e) => SelectYear(_year - 1);
 
-            _cmbYear = new ComboBox
-            {
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Location = new Point(52, 13),
-                Size = new Size(84, 28),
-                BackColor = UiTheme.Surface,
-                ForeColor = UiTheme.TextPrimary,
-                Font = new Font("Segoe UI", 10f, FontStyle.Bold)
-            };
+            _cmbYear = UiTheme.CreateDarkComboBox(_s, 13.5f);
+            _cmbYear.Size = new Size(S(88), S(30));
             _cmbYear.SelectedIndexChanged += (s, e) =>
             {
                 if (_updatingYears || _cmbYear.SelectedItem == null) return;
@@ -436,88 +467,89 @@ namespace YearGridWidget
                 if (int.TryParse(_cmbYear.SelectedItem.ToString(), out y)) SelectYear(y);
             };
 
-            _btnNextYear = UiTheme.CreateButton("›", false, false);
-            _btnNextYear.Location = new Point(142, 12);
-            _btnNextYear.Size = new Size(30, 28);
+            _btnNextYear = UiTheme.CreateButton("›", false, false, 15f, _s);
+            _btnNextYear.Size = new Size(S(32), S(30));
             _btnNextYear.Click += (s, e) => SelectYear(_year + 1);
+
+            _btnStats = UiTheme.CreateButton("Stats & Review…", false, false, 12.5f, _s);
+            _btnStats.Size = new Size(S(152), S(32));
+            _btnStats.Click += (s, e) => { if (_onOpenStats != null) _onOpenStats(_year); };
 
             _lblSummary = new Label
             {
-                Location = new Point(188, 16),
-                Size = new Size(560, 22),
                 ForeColor = UiTheme.TextMuted,
-                Font = new Font("Consolas", 9.5f),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+                Font = UiTheme.PxFont("Consolas", 12.5f, _s, FontStyle.Regular),
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true,
+                UseMnemonic = false
             };
 
-            _btnStats = UiTheme.CreateButton("Stats & Review…", false, false);
-            _btnStats.Location = new Point(808, 11);
-            _btnStats.Size = new Size(134, 30);
-            _btnStats.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnStats.Click += (s, e) => { if (_onOpenStats != null) _onOpenStats(_year); };
-
-            topBar.Controls.Add(_btnPrevYear);
-            topBar.Controls.Add(_cmbYear);
-            topBar.Controls.Add(_btnNextYear);
-            topBar.Controls.Add(_lblSummary);
-            topBar.Controls.Add(_btnStats);
+            _topBar.Controls.Add(_btnPrevYear);
+            _topBar.Controls.Add(_cmbYear);
+            _topBar.Controls.Add(_btnNextYear);
+            _topBar.Controls.Add(_lblSummary);
+            _topBar.Controls.Add(_btnStats);
+            _topBar.Resize += (s, e) => LayoutTopBar();
 
             _lblHover = new Label
             {
                 Dock = DockStyle.Bottom,
-                Height = 24,
-                Padding = new Padding(18, 2, 18, 0),
+                Height = S(28),
+                Padding = new Padding(pad, 0, pad, 0),
                 BackColor = UiTheme.Bg,
                 ForeColor = UiTheme.TextDim,
-                Font = new Font("Consolas", 8.8f),
+                Font = UiTheme.PxFont("Consolas", 11.5f, _s, FontStyle.Regular),
+                TextAlign = ContentAlignment.MiddleLeft,
                 UseMnemonic = false,
+                AutoEllipsis = true,
                 Text = "Click any past day or Today to backfill rating & note · Double-click to open Quick Rate popup"
             };
 
-            var inspector = new Panel
+            _inspector = new Panel
             {
                 Dock = DockStyle.Bottom,
-                Height = 166,
-                BackColor = UiTheme.Surface,
-                Padding = new Padding(16, 12, 16, 12)
+                Height = S(186),
+                BackColor = UiTheme.Surface
             };
-            inspector.Paint += (s, e) =>
+            _inspector.Paint += (s, e) =>
             {
-                using (var p = new Pen(UiTheme.Border, 1f))
-                    e.Graphics.DrawLine(p, 0, 0, inspector.Width, 0);
+                using (var p = new Pen(UiTheme.Border, Math.Max(1f, _s)))
+                    e.Graphics.DrawLine(p, 0, 0, _inspector.Width, 0);
             };
 
             _lblSelectedDate = new Label
             {
-                Location = new Point(18, 12),
-                Size = new Size(220, 22),
-                Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
-                ForeColor = UiTheme.TextPrimary
+                Font = UiTheme.PxFont("Segoe UI", 14.5f, _s, FontStyle.Bold),
+                ForeColor = UiTheme.TextPrimary,
+                TextAlign = ContentAlignment.MiddleLeft,
+                UseMnemonic = false
             };
 
             _lblSelectedLevel = new Label
             {
-                Location = new Point(18, 34),
-                Size = new Size(220, 18),
-                Font = new Font("Segoe UI", 8.8f),
-                ForeColor = UiTheme.TextMuted
+                Font = UiTheme.PxFont("Segoe UI", 12f, _s, FontStyle.Regular),
+                ForeColor = UiTheme.TextMuted,
+                TextAlign = ContentAlignment.MiddleLeft,
+                UseMnemonic = false
             };
 
-            _quickBtns = new Button[6];
+            _quickRow = new Panel
+            {
+                BackColor = UiTheme.Surface
+            };
+
+            _quickBtns = new RatingTileButton[6];
             string[] qLabels = { "4 · Peak", "3 · Deep", "2 · Good", "1 · Low", "0 · Missed", "Rest" };
-            int qx = 250;
             for (int i = 0; i < 6; i++)
             {
                 int lvl = _quickLevels[i];
-                var b = new Button
+                var b = new RatingTileButton
                 {
-                    Text = qLabels[i],
-                    Location = new Point(qx + i * 82, 14),
-                    Size = new Size(76, 32),
-                    FlatStyle = FlatStyle.Flat,
-                    Cursor = Cursors.Hand,
-                    Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                    Tag = lvl
+                    Level = lvl,
+                    TitleText = qLabels[i],
+                    SubText = null,
+                    ScaleFactor = _s,
+                    Height = S(34)
                 };
                 b.Click += (s, e) =>
                 {
@@ -527,59 +559,42 @@ namespace YearGridWidget
                     RefreshData();
                 };
                 _quickBtns[i] = b;
-                inspector.Controls.Add(b);
+                _quickRow.Controls.Add(b);
             }
 
-            _btnClearDay = UiTheme.CreateButton("Clear", false, true);
-            _btnClearDay.Location = new Point(748, 14);
-            _btnClearDay.Size = new Size(64, 32);
+            _btnClearDay = UiTheme.CreateButton("Clear", false, true, 12f, _s);
             _btnClearDay.Click += (s, e) =>
             {
                 _onSave(_selectedDate, null, null);
                 RefreshData();
             };
 
-            _btnFullEdit = UiTheme.CreateButton("Popup…", false, false);
-            _btnFullEdit.Location = new Point(820, 14);
-            _btnFullEdit.Size = new Size(76, 32);
+            _btnFullEdit = UiTheme.CreateButton("Popup…", false, false, 12f, _s);
             _btnFullEdit.Click += (s, e) => { if (_onOpenQuickRate != null) _onOpenQuickRate(_selectedDate); };
 
-            var lblNoteCap = new Label
+            _quickRow.Controls.Add(_btnClearDay);
+            _quickRow.Controls.Add(_btnFullEdit);
+
+            _lblNoteCap = new Label
             {
                 Text = "NOTE",
-                Location = new Point(18, 62),
-                Size = new Size(100, 16),
-                Font = new Font("Segoe UI", 7.8f, FontStyle.Bold),
-                ForeColor = UiTheme.TextDim
+                Font = UiTheme.PxFont("Segoe UI", 10.5f, _s, FontStyle.Bold),
+                ForeColor = UiTheme.TextDim,
+                TextAlign = ContentAlignment.MiddleLeft
             };
 
-            _txtNote = new TextBox
-            {
-                Location = new Point(18, 80),
-                Size = new Size(808, 70),
-                Multiline = true,
-                AcceptsReturn = true,
-                ScrollBars = ScrollBars.Vertical,
-                BackColor = UiTheme.Bg,
-                ForeColor = UiTheme.TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 9.5f),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
-            };
+            _txtNote = UiTheme.CreateBorderedTextBox(true, UiTheme.Bg, 13f, _s, out _noteWrap);
 
-            _btnSaveNote = UiTheme.CreateButton("Save Note", true, false);
-            _btnSaveNote.Location = new Point(836, 80);
-            _btnSaveNote.Size = new Size(104, 34);
-            _btnSaveNote.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnSaveNote = UiTheme.CreateButton("Save Note", true, false, 12.5f, _s);
             _btnSaveNote.Click += (s, e) => SaveSelectedNote();
 
-            inspector.Controls.Add(_lblSelectedDate);
-            inspector.Controls.Add(_lblSelectedLevel);
-            inspector.Controls.Add(_btnClearDay);
-            inspector.Controls.Add(_btnFullEdit);
-            inspector.Controls.Add(lblNoteCap);
-            inspector.Controls.Add(_txtNote);
-            inspector.Controls.Add(_btnSaveNote);
+            _inspector.Controls.Add(_lblSelectedDate);
+            _inspector.Controls.Add(_lblSelectedLevel);
+            _inspector.Controls.Add(_quickRow);
+            _inspector.Controls.Add(_lblNoteCap);
+            _inspector.Controls.Add(_noteWrap);
+            _inspector.Controls.Add(_btnSaveNote);
+            _inspector.Resize += (s, e) => LayoutInspector();
 
             _gridPanel = new DoubleBufferedPanel
             {
@@ -604,8 +619,8 @@ namespace YearGridWidget
 
             Controls.Add(_gridPanel);
             Controls.Add(_lblHover);
-            Controls.Add(inspector);
-            Controls.Add(topBar);
+            Controls.Add(_inspector);
+            Controls.Add(_topBar);
 
             KeyDown += (s, e) =>
             {
@@ -619,9 +634,62 @@ namespace YearGridWidget
             Load += (s, e) =>
             {
                 UiTheme.ApplyDarkTitleBar(this);
+                UiTheme.ClampToWorkArea(this);
+                LayoutTopBar();
+                LayoutInspector();
                 PopulateYearDropdown();
                 RefreshData();
             };
+        }
+
+        private void LayoutTopBar()
+        {
+            int pad = S(20);
+            int w = _topBar.ClientSize.Width;
+            _btnPrevYear.SetBounds(pad, S(14), S(32), S(30));
+            _cmbYear.SetBounds(_btnPrevYear.Right + S(6), S(14), S(88), S(30));
+            _btnNextYear.SetBounds(_cmbYear.Right + S(6), S(14), S(32), S(30));
+
+            int statsW = S(152);
+            _btnStats.SetBounds(Math.Max(_btnNextYear.Right + S(12), w - pad - statsW), S(13), statsW, S(32));
+            int sumLeft = _btnNextYear.Right + S(16);
+            _lblSummary.SetBounds(sumLeft, S(14), Math.Max(S(60), _btnStats.Left - sumLeft - S(12)), S(30));
+        }
+
+        private void LayoutInspector()
+        {
+            int pad = S(20);
+            int w = _inspector.ClientSize.Width;
+            int innerW = Math.Max(S(400), w - pad * 2);
+
+            _lblSelectedDate.SetBounds(pad, S(14), S(210), S(24));
+            _lblSelectedLevel.SetBounds(pad, S(38), S(210), S(20));
+
+            int qrLeft = pad + S(218);
+            int qrWidth = Math.Max(S(420), w - pad - qrLeft);
+            _quickRow.SetBounds(qrLeft, S(16), qrWidth, S(36));
+
+            int gap = S(6);
+            int clearW = S(72);
+            int popupW = S(82);
+            int rightReserve = clearW + gap + popupW + S(12);
+            int availBtns = Math.Max(S(240), qrWidth - rightReserve);
+            int bw = (availBtns - gap * 5) / 6;
+            int x = 0;
+            for (int i = 0; i < _quickBtns.Length; i++)
+            {
+                _quickBtns[i].SetBounds(x, 0, bw, S(34));
+                x += bw + gap;
+            }
+            _btnFullEdit.SetBounds(qrWidth - popupW, 0, popupW, S(34));
+            _btnClearDay.SetBounds(_btnFullEdit.Left - gap - clearW, 0, clearW, S(34));
+
+            _lblNoteCap.SetBounds(pad, S(68), S(120), S(18));
+
+            int saveW = S(112);
+            int noteW = Math.Max(S(200), innerW - saveW - S(12));
+            _noteWrap.SetBounds(pad, S(90), noteW, S(78));
+            _btnSaveNote.SetBounds(_noteWrap.Right + S(12), S(90), saveW, S(36));
         }
 
         private void PopulateYearDropdown()
@@ -648,8 +716,7 @@ namespace YearGridWidget
             _year = year;
             if (_selectedDate.Year != _year)
             {
-                DateTime candidate = _year == curYear ? DateTime.Now.Date : new DateTime(_year, 12, 31);
-                _selectedDate = candidate;
+                _selectedDate = _year == curYear ? DateTime.Now.Date : new DateTime(_year, 12, 31);
             }
             PopulateYearDropdown();
             RefreshData();
@@ -661,8 +728,9 @@ namespace YearGridWidget
             YearStats st = _store.GetYearStats(_year, DateTime.Now.Date);
             _lblSummary.Text = string.Format(
                 CultureInfo.InvariantCulture,
-                "Streak: {0}d  ·  Best: {1}d  ·  Avg: {2:F2}/4  ·  {3} work / {4} rest  ·  {5} notes",
-                st.CurrentStreak, st.YearLongestStreak, st.Average, st.RatedWorkDays, st.RestDays, st.NotesCount);
+                "Streak: {0}d · Best: {1}d · Avg: {2:F2}/4 · {3} work / {4} rest · {5}",
+                st.CurrentStreak, st.YearLongestStreak, st.Average, st.RatedWorkDays, st.RestDays,
+                UiTheme.Plural(st.NotesCount, "note", "notes"));
             UpdateInspector();
             _gridPanel.Invalidate();
         }
@@ -673,19 +741,15 @@ namespace YearGridWidget
             ActivityEntry entry;
             bool hasEntry = _store.TryGetEntry(_selectedDate, out entry);
             _lblSelectedLevel.Text = hasEntry ? ActivityStore.LevelLabel(entry.Level) : "Unrated";
+            _lblSelectedLevel.ForeColor = UiTheme.TextMuted;
             _txtNote.Text = hasEntry ? (entry.Note ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n") : "";
             _btnClearDay.Enabled = hasEntry;
             _btnSaveNote.Enabled = hasEntry;
 
             for (int i = 0; i < _quickBtns.Length; i++)
             {
-                int lvl = _quickLevels[i];
-                bool selected = hasEntry && entry.Level == lvl;
-                Color baseCol = UiTheme.ColorForLevel(lvl);
-                _quickBtns[i].BackColor = selected ? baseCol : UiTheme.BlendColor(UiTheme.Bg, baseCol, 0.55f);
-                _quickBtns[i].ForeColor = selected ? UiTheme.TextOnLevel(lvl) : UiTheme.TextPrimary;
-                _quickBtns[i].FlatAppearance.BorderSize = selected ? 2 : 1;
-                _quickBtns[i].FlatAppearance.BorderColor = selected ? UiTheme.TextPrimary : UiTheme.BorderForLevel(lvl);
+                _quickBtns[i].IsSelected = hasEntry && entry.Level == _quickLevels[i];
+                _quickBtns[i].Invalidate();
             }
         }
 
@@ -698,7 +762,6 @@ namespace YearGridWidget
                 _lblSelectedLevel.ForeColor = UiTheme.Warning;
                 return;
             }
-            _lblSelectedLevel.ForeColor = UiTheme.TextMuted;
             string note = _txtNote.Text.Replace("\r\n", "\n").TrimEnd();
             _onSave(_selectedDate, entry.Level, note);
             RefreshData();
@@ -720,33 +783,33 @@ namespace YearGridWidget
             int totalCols = (firstDow + (daysInYear - 1)) / 7 + 1;
             DateTime today = DateTime.Now.Date;
 
-            float padX = 24f;
-            float dayLabelW = 38f;
-            float monthLabelH = 22f;
-            float legendH = 26f;
-            float cardPadX = 18f;
-            float cardPadY = 16f;
+            float padX = 20f * _s;
+            float dayLabelW = 42f * _s;
+            float monthLabelH = 24f * _s;
+            float legendH = 26f * _s;
+            float cardPadX = 20f * _s;
+            float cardPadY = 16f * _s;
 
             float availW = Math.Max(200f, w - padX * 2f - cardPadX * 2f - dayLabelW);
-            float availH = Math.Max(80f, h - 24f - cardPadY * 2f - monthLabelH - legendH);
+            float availH = Math.Max(80f, h - 18f * _s - cardPadY * 2f - monthLabelH - legendH);
 
             float ratioGap = 0.27f;
             float stepW = availW / (totalCols - ratioGap);
             float stepH = availH / (7f - ratioGap);
-            float cellStep = Math.Max(6f, Math.Min(22f, Math.Min(stepW, stepH)));
+            float cellStep = Math.Max(6f * _s, Math.Min(26f * _s, Math.Min(stepW, stepH)));
             float cellGap = cellStep * ratioGap / (1f + ratioGap);
             float cellSize = cellStep - cellGap;
-            float radius = Math.Max(1.5f, cellSize * 0.18f);
+            float radius = Math.Max(1.5f, cellSize * 0.19f);
 
             float gridW = totalCols * cellStep - cellGap;
             float gridH = 7f * cellStep - cellGap;
             float cardW = cardPadX * 2f + dayLabelW + gridW;
-            float cardH = cardPadY * 2f + monthLabelH + gridH + legendH;
+            float cardH = cardPadY * 2f + monthLabelH + gridH + legendH + 8f * _s;
             float cardX = (w - cardW) / 2f;
-            float cardY = Math.Max(8f, (h - cardH) / 2f);
+            float cardY = Math.Max(6f * _s, (h - cardH) / 2f);
 
-            using (var cardPath = UiTheme.RoundedRect(cardX, cardY, cardW, cardH, 10f))
-            using (var cardPen = new Pen(UiTheme.CardBorder, 1.2f))
+            using (var cardPath = UiTheme.RoundedRect(cardX, cardY, cardW, cardH, 10f * _s))
+            using (var cardPen = new Pen(UiTheme.CardBorder, Math.Max(1f, 1.2f * _s)))
             {
                 g.DrawPath(cardPen, cardPath);
             }
@@ -754,7 +817,7 @@ namespace YearGridWidget
             float gridX = cardX + cardPadX + dayLabelW;
             float gridY = cardY + cardPadY + monthLabelH;
 
-            using (var fAxis = new Font("Segoe UI", 8.5f))
+            using (var fAxis = UiTheme.PxFont("Segoe UI", 12f, _s, FontStyle.Regular))
             using (var bMuted = new SolidBrush(UiTheme.TextMuted))
             using (var sfMidLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
             {
@@ -773,7 +836,7 @@ namespace YearGridWidget
                     int col = (firstDow + (ms - yearStart).Days) / 7;
                     float mx = gridX + col * cellStep;
                     string mTxt = ms.ToString("MMM", CultureInfo.InvariantCulture);
-                    if (mx > lastRight + 6f)
+                    if (mx > lastRight + 8f * _s)
                     {
                         g.DrawString(mTxt, fAxis, bMuted, mx, cardY + cardPadY);
                         lastRight = mx + g.MeasureString(mTxt, fAxis).Width;
@@ -819,34 +882,33 @@ namespace YearGridWidget
 
                 using (var p = UiTheme.RoundedRect(cx, cy, cellSize, cellSize, radius))
                 using (var b = new SolidBrush(fill))
-                using (var pen = new Pen(border, 0.9f))
+                using (var pen = new Pen(border, Math.Max(0.8f, 0.9f * _s)))
                 {
                     g.FillPath(b, p);
                     g.DrawPath(pen, p);
 
                     if (dt == _selectedDate)
                     {
-                        using (var selPen = new Pen(UiTheme.TextPrimary, 2.0f))
+                        using (var selPen = new Pen(UiTheme.TextPrimary, Math.Max(1.8f, 2.0f * _s)))
                             g.DrawPath(selPen, p);
                     }
                     else if (_hoveredDate.HasValue && dt == _hoveredDate.Value)
                     {
-                        using (var hovPen = new Pen(UiTheme.Info, 1.6f))
+                        using (var hovPen = new Pen(UiTheme.Info, Math.Max(1.4f, 1.6f * _s)))
                             g.DrawPath(hovPen, p);
                     }
                     else if (dt == today)
                     {
-                        using (var tdPen = new Pen(UiTheme.Accent, 1.4f))
+                        using (var tdPen = new Pen(UiTheme.Accent, Math.Max(1.2f, 1.4f * _s)))
                             g.DrawPath(tdPen, p);
                     }
                 }
 
-                // Tiny crisp dot in top-right corner when the day has a note
-                if (hasEntry && !string.IsNullOrWhiteSpace(entry.Note) && cellSize >= 9f)
+                if (hasEntry && !string.IsNullOrWhiteSpace(entry.Note) && cellSize >= 9f * _s)
                 {
-                    float dr = Math.Max(2.2f, cellSize * 0.22f);
-                    float dx = cx + cellSize - dr - 1.2f;
-                    float dy = cy + 1.2f;
+                    float dr = Math.Max(2.5f * _s, cellSize * 0.23f);
+                    float dx = cx + cellSize - dr - 1.5f * _s;
+                    float dy = cy + 1.5f * _s;
                     Color dotCol = entry.Level == ActivityStore.LevelPeak ? ColorTranslator.FromHtml("#0b120e") : UiTheme.TextPrimary;
                     using (var db = new SolidBrush(dotCol))
                         g.FillEllipse(db, dx, dy, dr, dr);
@@ -854,20 +916,20 @@ namespace YearGridWidget
             }
 
             // Legend row
-            float lyRow = gridY + gridH + 10f;
-            using (var fLeg = new Font("Consolas", 8f))
+            float lyRow = gridY + gridH + 14f * _s;
+            using (var fLeg = UiTheme.PxFont("Consolas", 11.5f, _s, FontStyle.Regular))
             using (var bDim = new SolidBrush(UiTheme.TextDim))
             {
-                g.DrawString("● Dot indicates day has a note", fLeg, bDim, gridX, lyRow + 1f);
+                g.DrawString("● Dot indicates day has a note", fLeg, bDim, gridX, lyRow);
 
-                float lCell = 11f, lGap = 4f, cursor = gridX + gridW;
+                float lCell = 12f * _s, lGap = 4f * _s, cursor = gridX + gridW;
                 int[] seq = { ActivityStore.LevelPeak, ActivityStore.LevelDeep, ActivityStore.LevelGood, ActivityStore.LevelLow, ActivityStore.LevelMissed, ActivityStore.LevelRest };
                 foreach (int lvl in seq)
                 {
                     cursor -= lCell;
-                    using (var sp = UiTheme.RoundedRect(cursor, lyRow + 2f, lCell, lCell, 2f))
+                    using (var sp = UiTheme.RoundedRect(cursor, lyRow + 1.5f * _s, lCell, lCell, 2f * _s))
                     using (var sb = new SolidBrush(UiTheme.ColorForLevel(lvl)))
-                    using (var pen = new Pen(UiTheme.BorderForLevel(lvl), 0.8f))
+                    using (var pen = new Pen(UiTheme.BorderForLevel(lvl), Math.Max(0.8f, 0.8f * _s)))
                     {
                         g.FillPath(sb, sp);
                         g.DrawPath(pen, sp);
@@ -876,7 +938,7 @@ namespace YearGridWidget
                 }
                 string legLbl = "Rest / 0–4 ";
                 float lw = g.MeasureString(legLbl, fLeg).Width;
-                g.DrawString(legLbl, fLeg, bDim, cursor - lw, lyRow + 1f);
+                g.DrawString(legLbl, fLeg, bDim, cursor - lw, lyRow);
             }
         }
 
@@ -934,7 +996,6 @@ namespace YearGridWidget
             DayCell hit;
             if (!TryHitCell(e.Location, out hit) || hit.IsFuture) return;
             _selectedDate = hit.Date;
-            _lblSelectedLevel.ForeColor = UiTheme.TextMuted;
             UpdateInspector();
             _gridPanel.Invalidate();
         }
@@ -946,64 +1007,72 @@ namespace YearGridWidget
             _selectedDate = hit.Date;
             if (_onOpenQuickRate != null) _onOpenQuickRate(_selectedDate);
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _appIcon != null) _appIcon.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     sealed class StatsForm : Form
     {
+        private readonly float _s;
+        private readonly Icon _appIcon;
         private readonly ActivityStore _store;
         private int _year;
         private bool _updatingYears;
-        private readonly Button _btnPrev;
+        private readonly DarkActionButton _btnPrev;
         private readonly ComboBox _cmbYear;
-        private readonly Button _btnNext;
+        private readonly DarkActionButton _btnNext;
         private readonly DoubleBufferedPanel _canvas;
+
+        private int S(float px) { return UiTheme.ScalePx(px, _s); }
 
         public StatsForm(ActivityStore store, int initialYear)
         {
+            _s = UiTheme.GetSystemDpiScale();
             _store = store;
             _year = initialYear;
 
+            AutoScaleMode = AutoScaleMode.None;
             Text = "Year Grid — Stats & Year in Review";
+            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
+            Icon = _appIcon;
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(760, 680);
-            ClientSize = new Size(840, 728);
+            MinimumSize = new Size(S(820), S(560));
+            ClientSize = new Size(S(900), S(640));
             BackColor = UiTheme.Bg;
             ForeColor = UiTheme.TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            AutoScaleDimensions = new SizeF(96F, 96F);
+            Font = UiTheme.PxFont("Segoe UI", 13f, _s, FontStyle.Regular);
             KeyPreview = true;
 
+            int pad = S(20);
             var topBar = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 52,
+                Height = S(58),
                 BackColor = UiTheme.Bg
             };
 
             var lblTitle = new Label
             {
                 Text = "Year in Review",
-                Location = new Point(20, 13),
-                Size = new Size(160, 26),
-                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
-                ForeColor = UiTheme.TextPrimary
+                Location = new Point(pad, S(14)),
+                Size = new Size(S(168), S(30)),
+                Font = UiTheme.PxFont("Segoe UI", 19f, _s, FontStyle.Bold),
+                ForeColor = UiTheme.TextPrimary,
+                TextAlign = ContentAlignment.MiddleLeft
             };
 
-            _btnPrev = UiTheme.CreateButton("‹", false, false);
-            _btnPrev.Location = new Point(190, 12);
-            _btnPrev.Size = new Size(30, 28);
+            _btnPrev = UiTheme.CreateButton("‹", false, false, 15f, _s);
+            _btnPrev.Location = new Point(lblTitle.Right + S(12), S(14));
+            _btnPrev.Size = new Size(S(32), S(30));
             _btnPrev.Click += (s, e) => SelectYear(_year - 1);
 
-            _cmbYear = new ComboBox
-            {
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Location = new Point(226, 13),
-                Size = new Size(84, 28),
-                BackColor = UiTheme.Surface,
-                ForeColor = UiTheme.TextPrimary,
-                Font = new Font("Segoe UI", 10f, FontStyle.Bold)
-            };
+            _cmbYear = UiTheme.CreateDarkComboBox(_s, 13.5f);
+            _cmbYear.Location = new Point(_btnPrev.Right + S(6), S(14));
+            _cmbYear.Size = new Size(S(88), S(30));
             _cmbYear.SelectedIndexChanged += (s, e) =>
             {
                 if (_updatingYears || _cmbYear.SelectedItem == null) return;
@@ -1011,9 +1080,9 @@ namespace YearGridWidget
                 if (int.TryParse(_cmbYear.SelectedItem.ToString(), out y)) SelectYear(y);
             };
 
-            _btnNext = UiTheme.CreateButton("›", false, false);
-            _btnNext.Location = new Point(316, 12);
-            _btnNext.Size = new Size(30, 28);
+            _btnNext = UiTheme.CreateButton("›", false, false, 15f, _s);
+            _btnNext.Location = new Point(_cmbYear.Right + S(6), S(14));
+            _btnNext.Size = new Size(S(32), S(30));
             _btnNext.Click += (s, e) => SelectYear(_year + 1);
 
             topBar.Controls.Add(lblTitle);
@@ -1036,6 +1105,7 @@ namespace YearGridWidget
             Load += (s, e) =>
             {
                 UiTheme.ApplyDarkTitleBar(this);
+                UiTheme.ClampToWorkArea(this);
                 PopulateYears();
                 _canvas.Invalidate();
             };
@@ -1083,18 +1153,18 @@ namespace YearGridWidget
 
         private void DrawCard(Graphics g, float x, float y, float w, float h, string title)
         {
-            using (var p = UiTheme.RoundedRect(x, y, w, h, 8f))
+            using (var p = UiTheme.RoundedRect(x, y, w, h, 8f * _s))
             using (var bg = new SolidBrush(UiTheme.Surface))
-            using (var pen = new Pen(UiTheme.CardBorder, 1f))
+            using (var pen = new Pen(UiTheme.CardBorder, Math.Max(1f, _s)))
             {
                 g.FillPath(bg, p);
                 g.DrawPath(pen, p);
             }
             if (!string.IsNullOrEmpty(title))
             {
-                using (var f = new Font("Segoe UI", 8f, FontStyle.Bold))
+                using (var f = UiTheme.PxFont("Segoe UI", 11f, _s, FontStyle.Bold))
                 using (var b = new SolidBrush(UiTheme.TextMuted))
-                    g.DrawString(title, f, b, x + 14f, y + 10f);
+                    g.DrawString(title, f, b, x + 14f * _s, y + 10f * _s);
             }
         }
 
@@ -1110,14 +1180,23 @@ namespace YearGridWidget
             YearStats prev = _store.GetYearStats(_year - 1, today);
             List<int> allYears = _store.GetAvailableYears(today.Year);
 
-            float pad = 18f;
+            float pad = 18f * _s;
             float w = _canvas.ClientSize.Width - pad * 2f;
-            float y = 6f;
+            float availH = Math.Max(480f * _s, _canvas.ClientSize.Height - 16f * _s);
+            float gapY = 11f * _s;
+            float y = 4f * _s;
+
+            // Proportional vertical bands so all 4 sections fit completely at 100%, 125%, and 150% DPI
+            float bodyH = availH - gapY * 3f - 8f * _s;
+            float kpiH = Math.Max(78f * _s, bodyH * 0.145f);
+            float yoyH = Math.Max(112f * _s, bodyH * 0.21f);
+            float remH = bodyH - kpiH - yoyH;
+            float monthH = Math.Max(140f * _s, remH * 0.44f);
+            float midH = Math.Max(178f * _s, remH - monthH);
 
             // 1. KPI Strip (6 cards)
-            float kpiGap = 10f;
+            float kpiGap = 10f * _s;
             float kpiW = (w - kpiGap * 5f) / 6f;
-            float kpiH = 82f;
             string bestSub = st.YearLongestStreak > 0
                 ? string.Format(CultureInfo.InvariantCulture, "{0:MMM d}–{1:MMM d}", st.YearLongestStart, st.YearLongestEnd)
                 : "No streak yet";
@@ -1143,39 +1222,41 @@ namespace YearGridWidget
                 "out of 4.00",
                 "rated 0–4",
                 "streak-safe",
-                st.NotesCount + " note(s)"
+                UiTheme.Plural(st.NotesCount, "note", "notes")
             };
             Color[] kColors = { UiTheme.Accent, UiTheme.Green3, UiTheme.TextPrimary, UiTheme.TextPrimary, UiTheme.Info, st.UnloggedPastDays > 0 ? UiTheme.Warning : UiTheme.TextDim };
 
-            using (var fLbl = new Font("Segoe UI", 7.2f, FontStyle.Bold))
-            using (var fVal = new Font("Consolas", 16f, FontStyle.Bold))
-            using (var fSub = new Font("Segoe UI", 7.4f))
+            using (var fLbl = UiTheme.PxFont("Segoe UI", 9.8f, _s, FontStyle.Bold))
+            using (var fVal = UiTheme.PxFont("Consolas", 23f, _s, FontStyle.Bold))
+            using (var fSub = UiTheme.PxFont("Segoe UI", 10.5f, _s, FontStyle.Regular))
+            using (var sfClip = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             {
                 for (int i = 0; i < 6; i++)
                 {
                     float kx = pad + i * (kpiW + kpiGap);
                     DrawCard(g, kx, y, kpiW, kpiH, null);
                     using (var bl = new SolidBrush(UiTheme.TextDim))
-                        g.DrawString(kLabels[i], fLbl, bl, kx + 10f, y + 10f);
+                        g.DrawString(kLabels[i], fLbl, bl, new RectangleF(kx + 11f * _s, y + 10f * _s, kpiW - 18f * _s, 18f * _s), sfClip);
                     using (var bv = new SolidBrush(kColors[i]))
-                        g.DrawString(kVals[i], fVal, bv, kx + 10f, y + 28f);
+                        g.DrawString(kVals[i], fVal, bv, kx + 11f * _s, y + 30f * _s);
                     using (var bs = new SolidBrush(UiTheme.TextDim))
-                        g.DrawString(kSubs[i], fSub, bs, new RectangleF(kx + 10f, y + 58f, kpiW - 16f, 18f));
+                        g.DrawString(kSubs[i], fSub, bs, new RectangleF(kx + 11f * _s, y + kpiH - 22f * _s, kpiW - 18f * _s, 18f * _s), sfClip);
                 }
             }
-            y += kpiH + 14f;
+            y += kpiH + gapY;
 
             // 2. Monthly Average Trend Bars
-            float monthH = 192f;
             DrawCard(g, pad, y, w, monthH, "MONTHLY AVERAGE TREND (" + _year + ")");
-            float chartX = pad + 34f;
-            float chartY = y + 38f;
-            float chartW = w - 52f;
-            float chartH = 112f;
+            float chartX = pad + 38f * _s;
+            float chartY = y + 38f * _s;
+            float chartW = w - 58f * _s;
+            float chartH = Math.Max(54f * _s, monthH - 78f * _s);
 
-            using (var gridPen = new Pen(UiTheme.CardBorder, 1f))
-            using (var fAxis = new Font("Consolas", 7.5f))
+            using (var gridPen = new Pen(UiTheme.CardBorder, Math.Max(1f, _s)))
+            using (var fAxis = UiTheme.PxFont("Consolas", 11f, _s, FontStyle.Regular))
             using (var bDim = new SolidBrush(UiTheme.TextDim))
+            using (var bMut = new SolidBrush(UiTheme.TextMuted))
+            using (var bPri = new SolidBrush(UiTheme.TextPrimary))
             using (var sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
             using (var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
             {
@@ -1183,11 +1264,11 @@ namespace YearGridWidget
                 {
                     float gy = chartY + chartH - (chartH * level / 4f);
                     g.DrawLine(gridPen, chartX, gy, chartX + chartW, gy);
-                    g.DrawString(level.ToString(CultureInfo.InvariantCulture), fAxis, bDim, chartX - 6f, gy, sfRight);
+                    g.DrawString(level.ToString(CultureInfo.InvariantCulture), fAxis, bDim, chartX - 8f * _s, gy, sfRight);
                 }
 
                 float slotW = chartW / 12f;
-                float barW = Math.Max(10f, Math.Min(34f, slotW * 0.6f));
+                float barW = Math.Max(12f * _s, Math.Min(36f * _s, slotW * 0.58f));
                 string[] months = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
                 for (int m = 0; m < 12; m++)
                 {
@@ -1196,29 +1277,26 @@ namespace YearGridWidget
                     if (cnt > 0)
                     {
                         double avg = st.MonthlyAvg[m];
-                        float bh = Math.Max(4f, (float)(chartH * avg / 4.0));
+                        float bh = Math.Max(4f * _s, (float)(chartH * avg / 4.0));
                         float bx = cx - barW / 2f;
                         float by = chartY + chartH - bh;
-                        using (var bp = UiTheme.RoundedRect(bx, by, barW, bh, 3f))
+                        using (var bp = UiTheme.RoundedRect(bx, by, barW, bh, 3f * _s))
                         using (var bb = new SolidBrush(ColorForAverage(avg)))
                             g.FillPath(bb, bp);
-                        using (var bPri = new SolidBrush(UiTheme.TextPrimary))
-                            g.DrawString(avg.ToString("F1", CultureInfo.InvariantCulture), fAxis, bPri, cx, by - 14f, sfCenter);
-                        g.DrawString(cnt + "d", fAxis, bDim, cx, chartY + chartH + 20f, sfCenter);
+                        g.DrawString(avg.ToString("F1", CultureInfo.InvariantCulture), fAxis, bPri, cx, by - 16f * _s, sfCenter);
+                        g.DrawString(cnt + "d", fAxis, bDim, cx, chartY + chartH + 22f * _s, sfCenter);
                     }
                     else
                     {
-                        g.DrawString("–", fAxis, bDim, cx, chartY + chartH - 14f, sfCenter);
+                        g.DrawString("–", fAxis, bDim, cx, chartY + chartH - 16f * _s, sfCenter);
                     }
-                    using (var bMut = new SolidBrush(UiTheme.TextMuted))
-                        g.DrawString(months[m], fAxis, bMut, cx, chartY + chartH + 6f, sfCenter);
+                    g.DrawString(months[m], fAxis, bMut, cx, chartY + chartH + 5f * _s, sfCenter);
                 }
             }
-            y += monthH + 14f;
+            y += monthH + gapY;
 
-            // 3. Lower two-column section: Rating Distribution & Weekday Performance
-            float midH = 212f;
-            float colGap = 14f;
+            // 3. Lower two-column section
+            float colGap = 14f * _s;
             float colW = (w - colGap) / 2f;
 
             // Left: Rating Distribution
@@ -1226,9 +1304,9 @@ namespace YearGridWidget
             int[] distLevels = { ActivityStore.LevelPeak, ActivityStore.LevelDeep, ActivityStore.LevelGood, ActivityStore.LevelLow, ActivityStore.LevelMissed, ActivityStore.LevelRest };
             string[] distNames = { "4 · Peak", "3 · Deep", "2 · Good", "1 · Low", "0 · Missed", "Rest / Off" };
             int totalLogged = st.RatedWorkDays + st.RestDays;
-            float dy = y + 36f;
-            float rowH = 27f;
-            using (var fRow = new Font("Consolas", 8.5f))
+            float dy = y + 34f * _s;
+            float rowH = Math.Max(22f * _s, (midH - 44f * _s) / 6f);
+            using (var fRow = UiTheme.PxFont("Consolas", 11.8f, _s, FontStyle.Regular))
             using (var bPri = new SolidBrush(UiTheme.TextPrimary))
             using (var bDim = new SolidBrush(UiTheme.TextDim))
             using (var sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Near })
@@ -1239,30 +1317,30 @@ namespace YearGridWidget
                     int cnt = st.GetLevelCount(lvl);
                     float pct = totalLogged > 0 ? (float)cnt / totalLogged : 0f;
 
-                    using (var sw = UiTheme.RoundedRect(pad + 14f, dy + 3f, 11f, 11f, 2f))
+                    using (var sw = UiTheme.RoundedRect(pad + 14f * _s, dy + 3f * _s, 11f * _s, 11f * _s, 2f * _s))
                     using (var sb = new SolidBrush(UiTheme.ColorForLevel(lvl)))
-                    using (var sp = new Pen(UiTheme.BorderForLevel(lvl), 0.8f))
+                    using (var sp = new Pen(UiTheme.BorderForLevel(lvl), Math.Max(0.8f, 0.8f * _s)))
                     {
                         g.FillPath(sb, sw);
                         g.DrawPath(sp, sw);
                     }
-                    g.DrawString(distNames[i], fRow, bPri, pad + 32f, dy);
+                    g.DrawString(distNames[i], fRow, bPri, pad + 32f * _s, dy);
 
-                    float bx = pad + 116f;
-                    float bw = colW - 208f;
-                    using (var trk = UiTheme.RoundedRect(bx, dy + 4f, bw, 10f, 5f))
+                    float bx = pad + 118f * _s;
+                    float bw = Math.Max(40f * _s, colW - 216f * _s);
+                    using (var trk = UiTheme.RoundedRect(bx, dy + 4f * _s, bw, 10f * _s, 5f * _s))
                     using (var tb = new SolidBrush(UiTheme.Bg))
                         g.FillPath(tb, trk);
                     if (pct > 0f)
                     {
-                        float fw = Math.Max(4f, bw * pct);
-                        using (var fp = UiTheme.RoundedRect(bx, dy + 4f, fw, 10f, 5f))
+                        float fw = Math.Max(4f * _s, bw * pct);
+                        using (var fp = UiTheme.RoundedRect(bx, dy + 4f * _s, fw, 10f * _s, 5f * _s))
                         using (var fb = new SolidBrush(lvl == ActivityStore.LevelMissed ? UiTheme.MissedBorder : UiTheme.ColorForLevel(lvl)))
                             g.FillPath(fb, fp);
                     }
 
                     string rightTxt = string.Format(CultureInfo.InvariantCulture, "{0,3} ({1:0}%)", cnt, pct * 100f);
-                    g.DrawString(rightTxt, fRow, bDim, pad + colW - 14f, dy, sfRight);
+                    g.DrawString(rightTxt, fRow, bDim, pad + colW - 14f * _s, dy, sfRight);
                     dy += rowH;
                 }
             }
@@ -1270,12 +1348,12 @@ namespace YearGridWidget
             // Right: Weekday Performance
             float rx = pad + colW + colGap;
             DrawCard(g, rx, y, colW, midH, "WEEKDAY PERFORMANCE (Mon–Sun)");
-            int[] dayOrder = { 1, 2, 3, 4, 5, 6, 0 }; // Monday..Sunday
+            int[] dayOrder = { 1, 2, 3, 4, 5, 6, 0 };
             string[] dayNames = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-            float wy = y + 36f;
-            float wRowH = 23.5f;
-            using (var fRow = new Font("Consolas", 8.5f))
-            using (var fTag = new Font("Segoe UI", 7f, FontStyle.Bold))
+            float wy = y + 34f * _s;
+            float wRowH = Math.Max(19f * _s, (midH - 44f * _s) / 7f);
+            using (var fRow = UiTheme.PxFont("Consolas", 11.8f, _s, FontStyle.Regular))
+            using (var fTag = UiTheme.PxFont("Segoe UI", 9.5f, _s, FontStyle.Bold))
             using (var bPri = new SolidBrush(UiTheme.TextPrimary))
             using (var bAcc = new SolidBrush(UiTheme.Accent))
             using (var bDim = new SolidBrush(UiTheme.TextDim))
@@ -1289,17 +1367,17 @@ namespace YearGridWidget
                     bool isBest = st.StrongestWeekday.HasValue && st.StrongestWeekday.Value == dow;
                     bool isWorst = st.WeakestWeekday.HasValue && st.WeakestWeekday.Value == dow;
 
-                    g.DrawString(dayNames[dow], fRow, isBest ? bAcc : bPri, rx + 14f, wy);
+                    g.DrawString(dayNames[dow], fRow, isBest ? bAcc : bPri, rx + 14f * _s, wy);
 
-                    float bx = rx + 54f;
-                    float bw = colW - 196f;
-                    using (var trk = UiTheme.RoundedRect(bx, wy + 4f, bw, 9f, 4.5f))
+                    float bx = rx + 54f * _s;
+                    float bw = Math.Max(40f * _s, colW - 208f * _s);
+                    using (var trk = UiTheme.RoundedRect(bx, wy + 4f * _s, bw, 9f * _s, 4.5f * _s))
                     using (var tb = new SolidBrush(UiTheme.Bg))
                         g.FillPath(tb, trk);
                     if (cnt > 0 && avg > 0)
                     {
-                        float fw = Math.Max(4f, (float)(bw * avg / 4.0));
-                        using (var fp = UiTheme.RoundedRect(bx, wy + 4f, fw, 9f, 4.5f))
+                        float fw = Math.Max(4f * _s, (float)(bw * avg / 4.0));
+                        using (var fp = UiTheme.RoundedRect(bx, wy + 4f * _s, fw, 9f * _s, 4.5f * _s))
                         using (var fb = new SolidBrush(ColorForAverage(avg)))
                             g.FillPath(fb, fp);
                     }
@@ -1307,37 +1385,34 @@ namespace YearGridWidget
                     string tag = isBest ? "BEST" : (isWorst ? "LOW" : "");
                     if (tag.Length > 0)
                     {
-                        Color tc = isBest ? UiTheme.Accent : UiTheme.Warning;
-                        using (var bTag = new SolidBrush(tc))
-                            g.DrawString(tag, fTag, bTag, bx + bw + 8f, wy + 2f);
+                        using (var bTag = new SolidBrush(isBest ? UiTheme.Accent : UiTheme.Warning))
+                            g.DrawString(tag, fTag, bTag, bx + bw + 8f * _s, wy + 2f * _s);
                     }
 
                     string valTxt = cnt > 0
                         ? string.Format(CultureInfo.InvariantCulture, "{0:F2} ({1}d)", avg, cnt)
                         : "—";
-                    g.DrawString(valTxt, fRow, bDim, rx + colW - 14f, wy, sfRight);
+                    g.DrawString(valTxt, fRow, bDim, rx + colW - 14f * _s, wy, sfRight);
                     wy += wRowH;
                 }
             }
-            y += midH + 14f;
+            y += midH + gapY;
 
             // 4. Year-over-Year Comparison Card
-            float yoyH = Math.Max(118f, _canvas.ClientSize.Height - y - 14f);
             DrawCard(g, pad, y, w, yoyH, string.Format(CultureInfo.InvariantCulture, "YEAR-OVER-YEAR COMPARISON ({0} vs {1})", _year, _year - 1));
             bool hasPrev = (prev.RatedWorkDays + prev.RestDays) > 0;
-            using (var fLbl = new Font("Segoe UI", 8f, FontStyle.Bold))
-            using (var fVal = new Font("Consolas", 10.5f, FontStyle.Bold))
-            using (var fSub = new Font("Consolas", 8f))
+            using (var fLbl = UiTheme.PxFont("Segoe UI", 10.5f, _s, FontStyle.Bold))
+            using (var fVal = UiTheme.PxFont("Consolas", 16f, _s, FontStyle.Bold))
+            using (var fSub = UiTheme.PxFont("Consolas", 11f, _s, FontStyle.Regular))
+            using (var fEmpty = UiTheme.PxFont("Segoe UI", 12.5f, _s, FontStyle.Regular))
+            using (var bDim = new SolidBrush(UiTheme.TextDim))
+            using (var bPri = new SolidBrush(UiTheme.TextPrimary))
             {
-                    if (!hasPrev)
+                if (!hasPrev)
                 {
-                    using (var fEmpty = new Font("Segoe UI", 9f))
-                    using (var bDim = new SolidBrush(UiTheme.TextDim))
-                    {
-                        g.DrawString(
-                            "No logged entries found for " + (_year - 1) + " yet. Comparison metrics appear automatically once multiple years exist.",
-                            fEmpty, bDim, pad + 14f, y + 36f);
-                    }
+                    g.DrawString(
+                        "No logged entries found for " + (_year - 1) + " yet. Comparison metrics appear automatically once multiple years exist.",
+                        fEmpty, bDim, pad + 14f * _s, y + 42f * _s);
                 }
                 else
                 {
@@ -1370,34 +1445,28 @@ namespace YearGridWidget
                         st.RestDays - prev.RestDays
                     };
 
-                    float slot = (w - 28f) / 5f;
+                    float slot = (w - 28f * _s) / 5f;
                     for (int i = 0; i < 5; i++)
                     {
-                        float cx = pad + 14f + i * slot;
-                        using (var bl = new SolidBrush(UiTheme.TextDim))
-                            g.DrawString(titles[i], fLbl, bl, cx, y + 32f);
-                        using (var bv = new SolidBrush(UiTheme.TextPrimary))
-                            g.DrawString(curVals[i], fVal, bv, cx, y + 48f);
+                        float cx = pad + 14f * _s + i * slot;
+                        g.DrawString(titles[i], fLbl, bDim, cx, y + 29f * _s);
+                        g.DrawString(curVals[i], fVal, bPri, cx, y + 43f * _s);
                         Color dc = UiTheme.TextDim;
                         if (goodIfPos[i] && rawDelta[i] > 0.005) dc = UiTheme.Accent;
                         else if (goodIfPos[i] && rawDelta[i] < -0.005) dc = UiTheme.Warning;
                         using (var bd = new SolidBrush(dc))
-                            g.DrawString(deltas[i], fSub, bd, cx, y + 70f);
+                            g.DrawString(deltas[i], fSub, bd, cx, y + 63f * _s);
                     }
                 }
 
                 if (allYears.Count > 1)
                 {
-                    using (var penSep = new Pen(UiTheme.CardBorder, 1f))
-                        g.DrawLine(penSep, pad + 14f, y + yoyH - 30f, pad + w - 14f, y + yoyH - 30f);
-                    using (var fFoot = new Font("Consolas", 8f))
-                    using (var bDim = new SolidBrush(UiTheme.TextDim))
-                    {
-                        g.DrawString(
-                            "Years logged: " + string.Join(", ", allYears.ConvertAll(delegate(int yr) { return yr.ToString(CultureInfo.InvariantCulture); }).ToArray()) +
-                            "  ·  All-time best streak: " + st.AllTimeLongestStreak + "d",
-                            fFoot, bDim, pad + 14f, y + yoyH - 22f);
-                    }
+                    using (var penSep = new Pen(UiTheme.CardBorder, Math.Max(1f, _s)))
+                        g.DrawLine(penSep, pad + 14f * _s, y + yoyH - 25f * _s, pad + w - 14f * _s, y + yoyH - 25f * _s);
+                    g.DrawString(
+                        "Years logged: " + string.Join(", ", allYears.ConvertAll(delegate(int yr) { return yr.ToString(CultureInfo.InvariantCulture); }).ToArray()) +
+                        "  ·  All-time best streak: " + st.AllTimeLongestStreak + "d",
+                        fSub, bDim, pad + 14f * _s, y + yoyH - 19f * _s);
                 }
             }
         }
@@ -1413,10 +1482,18 @@ namespace YearGridWidget
             string sign = diff > 0.005 ? "+" : "";
             return string.Format(CultureInfo.InvariantCulture, "vs {0} ({1}{2:F2})", prevText, sign, diff);
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _appIcon != null) _appIcon.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     sealed class RemindersForm : Form
     {
+        private readonly float _s;
+        private readonly Icon _appIcon;
         private readonly ActivityStore _store;
         private readonly Action _onSendTest;
         private readonly CheckBox _chkEnabled;
@@ -1425,78 +1502,103 @@ namespace YearGridWidget
         private readonly NumericUpDown _numSnoozeMins;
         private readonly NumericUpDown _numMaxSnoozes;
         private readonly CheckBox _chkToast;
-        private readonly Label _lblToastNote;
 
-        public RemindersForm(ActivityStore store, bool winRtCompiled, Action onSendTest)
+        private int S(float px) { return UiTheme.ScalePx(px, _s); }
+
+        public RemindersForm(ActivityStore store, bool winRtCompiled, string activeHotkeyLabel, Action onSendTest)
         {
+            _s = UiTheme.GetSystemDpiScale();
             _store = store;
             _onSendTest = onSendTest;
 
+            AutoScaleMode = AutoScaleMode.None;
             Text = "Reminders & Notifications";
+            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
+            Icon = _appIcon;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(440, 386);
             BackColor = UiTheme.Bg;
             ForeColor = UiTheme.TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            AutoScaleDimensions = new SizeF(96F, 96F);
+            Font = UiTheme.PxFont("Segoe UI", 13f, _s, FontStyle.Regular);
             KeyPreview = true;
+
+            int pad = S(20);
+            int innerW = S(440);
+            int cw = innerW + pad * 2;
+            int y = S(18);
 
             _chkEnabled = new CheckBox
             {
                 Text = "Enable daily unrated reminders",
                 Checked = _store.NudgeEnabled,
-                Location = new Point(20, 18),
-                Size = new Size(340, 24),
+                Location = new Point(pad, y),
+                Size = new Size(innerW, S(26)),
                 ForeColor = UiTheme.TextPrimary,
-                Font = new Font("Segoe UI", 10f, FontStyle.Bold)
+                Font = UiTheme.PxFont("Segoe UI", 14f, _s, FontStyle.Bold)
             };
 
+            y += S(38);
             var lblTimes = new Label
             {
                 Text = "REMINDER TIMES (24-hour HH:mm — supports multiple)",
-                Location = new Point(20, 52),
-                Size = new Size(390, 18),
-                Font = new Font("Segoe UI", 7.8f, FontStyle.Bold),
+                Location = new Point(pad, y),
+                Size = new Size(innerW, S(20)),
+                Font = UiTheme.PxFont("Segoe UI", 10.8f, _s, FontStyle.Bold),
                 ForeColor = UiTheme.TextMuted
+            };
+
+            y += S(24);
+            var listWrap = new Panel
+            {
+                Location = new Point(pad, y),
+                Size = new Size(S(200), S(116)),
+                BackColor = UiTheme.Surface,
+                Padding = new Padding(S(4))
+            };
+            listWrap.Paint += (s, e) =>
+            {
+                using (var p = new Pen(UiTheme.Border, Math.Max(1f, _s)))
+                    e.Graphics.DrawRectangle(p, 0, 0, listWrap.Width - 1, listWrap.Height - 1);
             };
 
             _lstTimes = new ListBox
             {
-                Location = new Point(20, 74),
-                Size = new Size(190, 108),
+                Dock = DockStyle.Fill,
+                BorderStyle = BorderStyle.None,
                 BackColor = UiTheme.Surface,
                 ForeColor = UiTheme.TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 10.5f)
+                Font = UiTheme.PxFont("Consolas", 14f, _s, FontStyle.Regular),
+                ItemHeight = S(22)
             };
             foreach (TimeSpan ts in ReminderScheduler.ParseTimes(_store.ReminderTimes))
             {
                 _lstTimes.Items.Add(string.Format(CultureInfo.InvariantCulture, "{0:D2}:{1:D2}", ts.Hours, ts.Minutes));
             }
+            listWrap.Controls.Add(_lstTimes);
 
+            int rx = pad + S(216);
+            int rw = innerW - S(216);
             _dtpTime = new DateTimePicker
             {
                 Format = DateTimePickerFormat.Custom,
                 CustomFormat = "HH:mm",
                 ShowUpDown = true,
                 Value = DateTime.Today.AddHours(21).AddMinutes(30),
-                Location = new Point(226, 74),
-                Size = new Size(100, 28),
-                Font = new Font("Consolas", 10.5f)
+                Location = new Point(rx, y),
+                Size = new Size(S(110), S(30)),
+                Font = UiTheme.PxFont("Consolas", 14f, _s, FontStyle.Regular)
             };
 
-            var btnAdd = UiTheme.CreateButton("Add Time", false, false);
-            btnAdd.Location = new Point(332, 73);
-            btnAdd.Size = new Size(88, 28);
+            var btnAdd = UiTheme.CreateButton("Add Time", false, false, 12.5f, _s);
+            btnAdd.Location = new Point(_dtpTime.Right + S(8), y - S(1));
+            btnAdd.Size = new Size(rw - S(118), S(32));
             btnAdd.Click += (s, e) => AddSelectedTime();
 
-            var btnRemove = UiTheme.CreateButton("Remove Selected", false, true);
-            btnRemove.Location = new Point(226, 110);
-            btnRemove.Size = new Size(194, 28);
+            var btnRemove = UiTheme.CreateButton("Remove Selected", false, true, 12.5f, _s);
+            btnRemove.Location = new Point(rx, y + S(40));
+            btnRemove.Size = new Size(rw, S(32));
             btnRemove.Click += (s, e) =>
             {
                 if (_lstTimes.SelectedIndex >= 0) _lstTimes.Items.RemoveAt(_lstTimes.SelectedIndex);
@@ -1505,17 +1607,18 @@ namespace YearGridWidget
             var lblTimesHint = new Label
             {
                 Text = "Each time fires once per day if Today is still unrated.",
-                Location = new Point(226, 146),
-                Size = new Size(196, 36),
-                Font = new Font("Segoe UI", 8f),
+                Location = new Point(rx, y + S(80)),
+                Size = new Size(rw, S(36)),
+                Font = UiTheme.PxFont("Segoe UI", 11f, _s, FontStyle.Regular),
                 ForeColor = UiTheme.TextDim
             };
 
+            y += S(134);
             var lblSnooze = new Label
             {
                 Text = "Snooze duration (minutes):",
-                Location = new Point(20, 200),
-                Size = new Size(200, 22),
+                Location = new Point(pad, y + S(2)),
+                Size = new Size(S(240), S(24)),
                 ForeColor = UiTheme.TextMuted
             };
             _numSnoozeMins = new NumericUpDown
@@ -1524,17 +1627,19 @@ namespace YearGridWidget
                 Maximum = 240,
                 Increment = 5,
                 Value = Math.Max(5, Math.Min(240, _store.SnoozeMinutes)),
-                Location = new Point(250, 198),
-                Size = new Size(80, 26),
+                Location = new Point(pad + S(256), y),
+                Size = new Size(S(90), S(28)),
                 BackColor = UiTheme.Surface,
-                ForeColor = UiTheme.TextPrimary
+                ForeColor = UiTheme.TextPrimary,
+                Font = UiTheme.PxFont("Consolas", 13f, _s, FontStyle.Regular)
             };
 
+            y += S(38);
             var lblMax = new Label
             {
                 Text = "Max snoozes per day:",
-                Location = new Point(20, 234),
-                Size = new Size(200, 22),
+                Location = new Point(pad, y + S(2)),
+                Size = new Size(S(240), S(24)),
                 ForeColor = UiTheme.TextMuted
             };
             _numMaxSnoozes = new NumericUpDown
@@ -1542,49 +1647,69 @@ namespace YearGridWidget
                 Minimum = 0,
                 Maximum = 10,
                 Value = Math.Max(0, Math.Min(10, _store.MaxSnoozes)),
-                Location = new Point(250, 232),
-                Size = new Size(80, 26),
+                Location = new Point(pad + S(256), y),
+                Size = new Size(S(90), S(28)),
                 BackColor = UiTheme.Surface,
-                ForeColor = UiTheme.TextPrimary
+                ForeColor = UiTheme.TextPrimary,
+                Font = UiTheme.PxFont("Consolas", 13f, _s, FontStyle.Regular)
             };
 
+            y += S(42);
             _chkToast = new CheckBox
             {
                 Text = "Use Windows toast notifications with quick-rate buttons",
                 Checked = _store.ToastActionsEnabled,
-                Location = new Point(20, 272),
-                Size = new Size(400, 24),
-                ForeColor = UiTheme.TextPrimary
+                Location = new Point(pad, y),
+                Size = new Size(innerW, S(26)),
+                ForeColor = UiTheme.TextPrimary,
+                Font = UiTheme.PxFont("Segoe UI", 12.5f, _s, FontStyle.Regular)
             };
 
-            _lblToastNote = new Label
+            y += S(28);
+            var lblToastNote = new Label
             {
                 Text = winRtCompiled
                     ? "Falls back automatically to tray balloon if blocked by Windows / Focus Assist."
                     : "WinRT toast metadata not present at build time; tray balloon will be used.",
-                Location = new Point(38, 296),
-                Size = new Size(382, 32),
-                Font = new Font("Segoe UI", 8f),
+                Location = new Point(pad + S(20), y),
+                Size = new Size(innerW - S(20), S(32)),
+                Font = UiTheme.PxFont("Segoe UI", 11f, _s, FontStyle.Regular),
                 ForeColor = UiTheme.TextDim
             };
 
-            var btnTest = UiTheme.CreateButton("Send Test", false, false);
-            btnTest.Location = new Point(20, 338);
-            btnTest.Size = new Size(100, 32);
+            y += S(36);
+            var lblHotkey = new Label
+            {
+                Text = "Quick Rate global shortcut:  " + (string.IsNullOrEmpty(activeHotkeyLabel) ? "Ctrl+Alt+Y" : activeHotkeyLabel),
+                Location = new Point(pad, y),
+                Size = new Size(innerW, S(22)),
+                Font = UiTheme.PxFont("Consolas", 11.5f, _s, FontStyle.Regular),
+                ForeColor = UiTheme.Info,
+                UseMnemonic = false
+            };
+
+            y += S(34);
+            var footerLine = new Panel
+            {
+                Location = new Point(0, y),
+                Size = new Size(cw, Math.Max(1, S(1))),
+                BackColor = UiTheme.CardBorder
+            };
+
+            y += S(14);
+            int btnH = S(34);
+            var btnTest = UiTheme.CreateButton("Send Test", false, false, 12.5f, _s);
+            btnTest.Location = new Point(pad, y);
+            btnTest.Size = new Size(S(104), btnH);
             btnTest.Click += (s, e) =>
             {
                 SaveSettings();
                 if (_onSendTest != null) _onSendTest();
             };
 
-            var btnCancel = UiTheme.CreateButton("Cancel", false, false);
-            btnCancel.Location = new Point(232, 338);
-            btnCancel.Size = new Size(88, 32);
-            btnCancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
-
-            var btnSave = UiTheme.CreateButton("Save", true, false);
-            btnSave.Location = new Point(328, 338);
-            btnSave.Size = new Size(92, 32);
+            var btnSave = UiTheme.CreateButton("Save", true, false, 12.5f, _s);
+            btnSave.Location = new Point(pad + innerW - S(96), y);
+            btnSave.Size = new Size(S(96), btnH);
             btnSave.Click += (s, e) =>
             {
                 SaveSettings();
@@ -1592,9 +1717,16 @@ namespace YearGridWidget
                 Close();
             };
 
+            var btnCancel = UiTheme.CreateButton("Cancel", false, false, 12.5f, _s);
+            btnCancel.Location = new Point(btnSave.Left - S(8) - S(92), y);
+            btnCancel.Size = new Size(S(92), btnH);
+            btnCancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
+
+            ClientSize = new Size(cw, y + btnH + pad);
+
             Controls.Add(_chkEnabled);
             Controls.Add(lblTimes);
-            Controls.Add(_lstTimes);
+            Controls.Add(listWrap);
             Controls.Add(_dtpTime);
             Controls.Add(btnAdd);
             Controls.Add(btnRemove);
@@ -1604,13 +1736,19 @@ namespace YearGridWidget
             Controls.Add(lblMax);
             Controls.Add(_numMaxSnoozes);
             Controls.Add(_chkToast);
-            Controls.Add(_lblToastNote);
+            Controls.Add(lblToastNote);
+            Controls.Add(lblHotkey);
+            Controls.Add(footerLine);
             Controls.Add(btnTest);
             Controls.Add(btnCancel);
             Controls.Add(btnSave);
 
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Close(); };
-            Load += (s, e) => UiTheme.ApplyDarkTitleBar(this);
+            Load += (s, e) =>
+            {
+                UiTheme.ApplyDarkTitleBar(this);
+                UiTheme.ClampToWorkArea(this);
+            };
         }
 
         private void AddSelectedTime()
@@ -1644,124 +1782,212 @@ namespace YearGridWidget
             _store.ToastActionsEnabled = _chkToast.Checked;
             _store.SavePrefs();
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _appIcon != null) _appIcon.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     sealed class MergeConflictForm : Form
     {
-        private readonly MergePlan _plan;
+        private readonly float _s;
+        private readonly Icon _appIcon;
         private readonly Dictionary<string, MergeChoice> _choices = new Dictionary<string, MergeChoice>(StringComparer.Ordinal);
         private readonly RadioButton _rbMerge;
         private readonly RadioButton _rbReplace;
-        private readonly Button _btnAllLocal;
-        private readonly Button _btnAllIncoming;
+        private readonly DarkActionButton _btnAllLocal;
+        private readonly DarkActionButton _btnAllIncoming;
         private readonly Panel _scrollPanel;
         private readonly List<ConflictRow> _rows = new List<ConflictRow>();
 
         public bool ReplaceAll { get { return _rbReplace.Checked; } }
         public Dictionary<string, MergeChoice> Choices { get { return _choices; } }
 
+        private int S(float px) { return UiTheme.ScalePx(px, _s); }
+
         private sealed class ConflictRow
         {
             public string DateKey;
-            public Button BtnLocal;
-            public Button BtnIncoming;
+            public ConflictChoiceButton BtnLocal;
+            public ConflictChoiceButton BtnIncoming;
+        }
+
+        private sealed class ConflictChoiceButton : Button
+        {
+            public bool IsSelected { get; set; }
+            public bool IsLocal { get; set; }
+            public float ScaleFactor { get; set; }
+            public string HeaderText { get; set; }
+            public string DetailText { get; set; }
+            private bool _hover;
+
+            public ConflictChoiceButton()
+            {
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                FlatStyle = FlatStyle.Flat;
+                FlatAppearance.BorderSize = 0;
+                Cursor = Cursors.Hand;
+            }
+
+            protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+            protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+
+            protected override void OnPaint(PaintEventArgs pevent)
+            {
+                Graphics g = pevent.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                g.Clear(Parent != null ? Parent.BackColor : UiTheme.Bg);
+
+                Color fill = IsSelected
+                    ? (IsLocal ? ColorTranslator.FromHtml("#153520") : ColorTranslator.FromHtml("#172d47"))
+                    : (_hover ? UiTheme.SurfaceAlt : UiTheme.Surface);
+                Color border = IsSelected
+                    ? (IsLocal ? UiTheme.Accent : UiTheme.Info)
+                    : UiTheme.Border;
+                float bw = IsSelected ? Math.Max(2f, 2f * ScaleFactor) : Math.Max(1f, 1f * ScaleFactor);
+                float r = 6f * ScaleFactor;
+
+                using (var path = UiTheme.RoundedRect(bw * 0.5f, bw * 0.5f, Width - bw - 1f, Height - bw - 1f, r))
+                using (var br = new SolidBrush(fill))
+                using (var pen = new Pen(border, bw))
+                {
+                    g.FillPath(br, path);
+                    g.DrawPath(pen, path);
+                }
+
+                int pad = UiTheme.ScalePx(10, ScaleFactor);
+                int topH = UiTheme.ScalePx(22, ScaleFactor);
+                using (var fHead = UiTheme.PxFont("Segoe UI", 12f, ScaleFactor, FontStyle.Bold))
+                using (var fDet = UiTheme.PxFont("Segoe UI", 11.2f, ScaleFactor, FontStyle.Regular))
+                {
+                    TextRenderer.DrawText(g, HeaderText ?? "", fHead,
+                        new Rectangle(pad, UiTheme.ScalePx(6, ScaleFactor), Width - pad * 2, topH),
+                        IsSelected ? UiTheme.TextPrimary : UiTheme.TextMuted,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, DetailText ?? "", fDet,
+                        new Rectangle(pad, UiTheme.ScalePx(27, ScaleFactor), Width - pad * 2, Height - UiTheme.ScalePx(31, ScaleFactor)),
+                        IsSelected ? UiTheme.TextMuted : UiTheme.TextDim,
+                        TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                }
+            }
         }
 
         public MergeConflictForm(MergePlan plan, string sourceLabel, bool allowReplace)
         {
-            _plan = plan;
+            _s = UiTheme.GetSystemDpiScale();
             for (int i = 0; i < plan.Conflicts.Count; i++)
             {
                 _choices[plan.Conflicts[i].DateKey] = MergeChoice.KeepLocal;
             }
 
+            AutoScaleMode = AutoScaleMode.None;
             Text = "Sync & Restore — Merge Activity";
+            _appIcon = UiTheme.CreateAppIcon(Math.Max(16, S(24)));
+            Icon = _appIcon;
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(680, 380);
-            ClientSize = new Size(760, plan.Conflicts.Count > 0 ? 540 : 270);
+            MinimumSize = new Size(S(700), S(320));
+            ClientSize = new Size(S(800), plan.Conflicts.Count > 0 ? S(560) : S(280));
             BackColor = UiTheme.Bg;
             ForeColor = UiTheme.TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            AutoScaleDimensions = new SizeF(96F, 96F);
+            Font = UiTheme.PxFont("Segoe UI", 13f, _s, FontStyle.Regular);
             KeyPreview = true;
+
+            int pad = S(20);
+            int innerW = ClientSize.Width - pad * 2;
 
             var lblTitle = new Label
             {
                 Text = "Incoming data from " + sourceLabel,
-                Location = new Point(20, 14),
-                Size = new Size(720, 26),
-                Font = new Font("Segoe UI", 12f, FontStyle.Bold),
-                ForeColor = UiTheme.TextPrimary
+                Location = new Point(pad, S(16)),
+                Size = new Size(innerW, S(28)),
+                Font = UiTheme.PxFont("Segoe UI", 17.5f, _s, FontStyle.Bold),
+                ForeColor = UiTheme.TextPrimary,
+                UseMnemonic = false,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
 
             var lblSummary = new Label
             {
                 Text = string.Format(
                     CultureInfo.InvariantCulture,
-                    "+{0} new day(s)   ·   {1} conflict(s)   ·   {2} identical   ·   {3} local-only kept",
-                    plan.OnlyIncoming.Count, plan.Conflicts.Count, plan.IdenticalCount, plan.OnlyLocal.Count),
-                Location = new Point(20, 44),
-                Size = new Size(720, 22),
-                Font = new Font("Consolas", 9.2f),
-                ForeColor = plan.Conflicts.Count > 0 ? UiTheme.Warning : UiTheme.Accent
+                    "+{0} new   ·   {1}   ·   {2} identical   ·   {3} local-only kept",
+                    plan.OnlyIncoming.Count,
+                    UiTheme.Plural(plan.Conflicts.Count, "conflict", "conflicts"),
+                    plan.IdenticalCount,
+                    plan.OnlyLocal.Count),
+                Location = new Point(pad, S(48)),
+                Size = new Size(innerW, S(22)),
+                Font = UiTheme.PxFont("Consolas", 12.2f, _s, FontStyle.Regular),
+                ForeColor = plan.Conflicts.Count > 0 ? UiTheme.Warning : UiTheme.Accent,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
 
             _rbMerge = new RadioButton
             {
                 Text = "Merge by date (recommended — preserves local-only days)",
                 Checked = true,
-                Location = new Point(20, 74),
-                Size = new Size(420, 24),
-                ForeColor = UiTheme.TextPrimary
+                Location = new Point(pad, S(80)),
+                Size = new Size(S(500), S(24)),
+                ForeColor = UiTheme.TextPrimary,
+                Font = UiTheme.PxFont("Segoe UI", 12.5f, _s, FontStyle.Regular)
             };
             _rbReplace = new RadioButton
             {
                 Text = "Replace entire file with incoming backup",
                 Checked = false,
                 Visible = allowReplace,
-                Location = new Point(20, 100),
-                Size = new Size(420, 24),
-                ForeColor = UiTheme.TextMuted
+                Location = new Point(pad, S(106)),
+                Size = new Size(S(500), S(24)),
+                ForeColor = UiTheme.TextMuted,
+                Font = UiTheme.PxFont("Segoe UI", 12.5f, _s, FontStyle.Regular)
             };
 
-            int topAfterMode = allowReplace ? 132 : 108;
+            int topAfterMode = allowReplace ? S(142) : S(116);
 
-            _btnAllLocal = UiTheme.CreateButton("All Local", false, false);
-            _btnAllLocal.Location = new Point(552, topAfterMode - 4);
-            _btnAllLocal.Size = new Size(90, 26);
-            _btnAllLocal.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnAllLocal.Visible = plan.Conflicts.Count > 0;
-            _btnAllLocal.Click += (s, e) => SetAllChoices(MergeChoice.KeepLocal);
-
-            _btnAllIncoming = UiTheme.CreateButton("All Incoming", false, false);
-            _btnAllIncoming.Location = new Point(648, topAfterMode - 4);
-            _btnAllIncoming.Size = new Size(92, 26);
+            _btnAllIncoming = UiTheme.CreateButton("All Incoming", false, false, 11.8f, _s);
+            _btnAllIncoming.Size = new Size(S(104), S(28));
+            _btnAllIncoming.Location = new Point(ClientSize.Width - pad - _btnAllIncoming.Width, topAfterMode - S(3));
             _btnAllIncoming.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnAllIncoming.Visible = plan.Conflicts.Count > 0;
             _btnAllIncoming.Click += (s, e) => SetAllChoices(MergeChoice.UseIncoming);
 
+            _btnAllLocal = UiTheme.CreateButton("All Local", false, false, 11.8f, _s);
+            _btnAllLocal.Size = new Size(S(92), S(28));
+            _btnAllLocal.Location = new Point(_btnAllIncoming.Left - S(8) - _btnAllLocal.Width, topAfterMode - S(3));
+            _btnAllLocal.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnAllLocal.Visible = plan.Conflicts.Count > 0;
+            _btnAllLocal.Click += (s, e) => SetAllChoices(MergeChoice.KeepLocal);
+
             var lblConflicts = new Label
             {
                 Text = plan.Conflicts.Count > 0 ? "CHOOSE WHICH VERSION TO KEEP FOR EACH CONFLICTING DATE:" : "No conflicting dates — all entries merge cleanly.",
-                Location = new Point(20, topAfterMode),
-                Size = new Size(520, 20),
-                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-                ForeColor = UiTheme.TextMuted
+                Location = new Point(pad, topAfterMode + S(2)),
+                Size = new Size(Math.Max(S(240), _btnAllLocal.Left - pad - S(12)), S(22)),
+                Font = UiTheme.PxFont("Segoe UI", 10.8f, _s, FontStyle.Bold),
+                ForeColor = UiTheme.TextMuted,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
 
             _scrollPanel = new Panel
             {
-                Location = new Point(20, topAfterMode + 26),
-                Size = new Size(ClientSize.Width - 40, Math.Max(40, ClientSize.Height - topAfterMode - 90)),
+                Location = new Point(pad, topAfterMode + S(32)),
+                Size = new Size(innerW, Math.Max(S(40), ClientSize.Height - topAfterMode - S(106))),
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
                 AutoScroll = true,
                 BackColor = UiTheme.Surface,
-                BorderStyle = BorderStyle.FixedSingle,
+                Padding = new Padding(S(8)),
                 Visible = plan.Conflicts.Count > 0
             };
+            _scrollPanel.Paint += (s, e) =>
+            {
+                using (var p = new Pen(UiTheme.Border, Math.Max(1f, _s)))
+                    e.Graphics.DrawRectangle(p, 0, 0, _scrollPanel.Width - 1, _scrollPanel.Height - 1);
+            };
 
-            int ry = 8;
+            int ry = S(8);
             for (int i = 0; i < plan.Conflicts.Count; i++)
             {
                 MergeConflict c = plan.Conflicts[i];
@@ -1769,8 +1995,8 @@ namespace YearGridWidget
 
                 var rowCard = new Panel
                 {
-                    Location = new Point(8, ry),
-                    Size = new Size(_scrollPanel.ClientSize.Width - 34, 62),
+                    Location = new Point(S(8), ry),
+                    Size = new Size(_scrollPanel.ClientSize.Width - S(32), S(68)),
                     Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                     BackColor = UiTheme.Bg
                 };
@@ -1778,74 +2004,77 @@ namespace YearGridWidget
                 var lblDate = new Label
                 {
                     Text = dk,
-                    Location = new Point(10, 20),
-                    Size = new Size(92, 20),
-                    Font = new Font("Consolas", 9.5f, FontStyle.Bold),
-                    ForeColor = UiTheme.TextPrimary
+                    Location = new Point(S(12), 0),
+                    Size = new Size(S(102), S(68)),
+                    Font = UiTheme.PxFont("Consolas", 13f, _s, FontStyle.Bold),
+                    ForeColor = UiTheme.TextPrimary,
+                    TextAlign = ContentAlignment.MiddleLeft
                 };
 
-                var btnLocal = new Button
+                string lNote = FormatNoteSnippet(c.Local.Note);
+                string rNote = FormatNoteSnippet(c.Incoming.Note);
+
+                var btnLocal = new ConflictChoiceButton
                 {
-                    Text = FormatEntryChoice("LOCAL", c.Local),
-                    Location = new Point(108, 6),
-                    Size = new Size(276, 50),
-                    FlatStyle = FlatStyle.Flat,
-                    TextAlign = ContentAlignment.MiddleLeft,
-                    Font = new Font("Segoe UI", 8.2f),
-                    Cursor = Cursors.Hand
+                    IsLocal = true,
+                    ScaleFactor = _s,
+                    HeaderText = "LOCAL:  " + ActivityStore.LevelLabel(c.Local.Level),
+                    DetailText = lNote
                 };
                 btnLocal.Click += (s, e) => { _choices[dk] = MergeChoice.KeepLocal; UpdateRowVisuals(); };
 
-                var btnInc = new Button
+                var btnInc = new ConflictChoiceButton
                 {
-                    Text = FormatEntryChoice("INCOMING", c.Incoming),
-                    Location = new Point(392, 6),
-                    Size = new Size(276, 50),
-                    FlatStyle = FlatStyle.Flat,
-                    TextAlign = ContentAlignment.MiddleLeft,
-                    Font = new Font("Segoe UI", 8.2f),
-                    Cursor = Cursors.Hand,
-                    Anchor = AnchorStyles.Top | AnchorStyles.Left
+                    IsLocal = false,
+                    ScaleFactor = _s,
+                    HeaderText = "INCOMING:  " + ActivityStore.LevelLabel(c.Incoming.Level),
+                    DetailText = rNote
                 };
                 btnInc.Click += (s, e) => { _choices[dk] = MergeChoice.UseIncoming; UpdateRowVisuals(); };
 
                 rowCard.Controls.Add(lblDate);
                 rowCard.Controls.Add(btnLocal);
                 rowCard.Controls.Add(btnInc);
-                rowCard.Resize += (s, e) =>
-                {
-                    int half = Math.Max(140, (rowCard.ClientSize.Width - 122) / 2);
-                    btnLocal.Width = half;
-                    btnInc.Left = 108 + half + 8;
-                    btnInc.Width = half;
-                };
-                _scrollPanel.Controls.Add(rowCard);
+                rowCard.Resize += (s, e) => LayoutConflictCard(rowCard, lblDate, btnLocal, btnInc);
+                LayoutConflictCard(rowCard, lblDate, btnLocal, btnInc);
 
+                _scrollPanel.Controls.Add(rowCard);
                 _rows.Add(new ConflictRow { DateKey = dk, BtnLocal = btnLocal, BtnIncoming = btnInc });
-                ry += 68;
+                ry += S(76);
             }
+
+            var footerLine = new Panel
+            {
+                Location = new Point(0, ClientSize.Height - S(62)),
+                Size = new Size(ClientSize.Width, Math.Max(1, S(1))),
+                BackColor = UiTheme.CardBorder,
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+            };
+
+            int btnH = S(34);
+            var btnApply = UiTheme.CreateButton("Apply", true, false, 12.5f, _s);
+            btnApply.Size = new Size(S(96), btnH);
+            btnApply.Location = new Point(ClientSize.Width - pad - btnApply.Width, ClientSize.Height - S(48));
+            btnApply.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            btnApply.Click += (s, e) => { DialogResult = DialogResult.OK; Close(); };
+
+            var btnCancel = UiTheme.CreateButton("Cancel", false, false, 12.5f, _s);
+            btnCancel.Size = new Size(S(92), btnH);
+            btnCancel.Location = new Point(btnApply.Left - S(8) - btnCancel.Width, ClientSize.Height - S(48));
+            btnCancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            btnCancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
 
             var lblSafe = new Label
             {
                 Text = "A safety copy of your current activity.json will be saved under output\\backups\\ first.",
-                Location = new Point(20, ClientSize.Height - 44),
-                Size = new Size(490, 20),
-                Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
-                Font = new Font("Segoe UI", 8.2f),
-                ForeColor = UiTheme.TextDim
+                Location = new Point(pad, ClientSize.Height - S(46)),
+                Size = new Size(btnCancel.Left - pad - S(12), S(28)),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+                Font = UiTheme.PxFont("Segoe UI", 11.2f, _s, FontStyle.Regular),
+                ForeColor = UiTheme.TextDim,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
             };
-
-            var btnCancel = UiTheme.CreateButton("Cancel", false, false);
-            btnCancel.Location = new Point(ClientSize.Width - 210, ClientSize.Height - 48);
-            btnCancel.Size = new Size(88, 32);
-            btnCancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
-            btnCancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
-
-            var btnApply = UiTheme.CreateButton("Apply", true, false);
-            btnApply.Location = new Point(ClientSize.Width - 112, ClientSize.Height - 48);
-            btnApply.Size = new Size(92, 32);
-            btnApply.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
-            btnApply.Click += (s, e) => { DialogResult = DialogResult.OK; Close(); };
 
             _rbMerge.CheckedChanged += (s, e) => ToggleMode();
             _rbReplace.CheckedChanged += (s, e) => ToggleMode();
@@ -1858,6 +2087,7 @@ namespace YearGridWidget
             Controls.Add(_btnAllIncoming);
             Controls.Add(lblConflicts);
             Controls.Add(_scrollPanel);
+            Controls.Add(footerLine);
             Controls.Add(lblSafe);
             Controls.Add(btnCancel);
             Controls.Add(btnApply);
@@ -1866,18 +2096,28 @@ namespace YearGridWidget
             Load += (s, e) =>
             {
                 UiTheme.ApplyDarkTitleBar(this);
+                UiTheme.ClampToWorkArea(this);
                 UpdateRowVisuals();
                 ToggleMode();
             };
         }
 
-        private static string FormatEntryChoice(string tag, ActivityEntry entry)
+        private void LayoutConflictCard(Panel card, Label lblDate, Control btnLocal, Control btnInc)
         {
-            string lvl = ActivityStore.LevelLabel(entry.Level);
-            string note = (entry.Note ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
-            if (note.Length == 0) return tag + ":  " + lvl + "\n(no note)";
-            if (note.Length > 42) note = note.Substring(0, 39) + "…";
-            return tag + ":  " + lvl + "\n\"" + note + "\"";
+            int left = lblDate.Right + S(6);
+            int gap = S(8);
+            int half = Math.Max(S(140), (card.ClientSize.Width - left - S(8) - gap) / 2);
+            int h = S(54);
+            int y = (card.ClientSize.Height - h) / 2;
+            btnLocal.SetBounds(left, y, half, h);
+            btnInc.SetBounds(left + half + gap, y, half, h);
+        }
+
+        private static string FormatNoteSnippet(string note)
+        {
+            string flat = (note ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            if (flat.Length == 0) return "(no note)";
+            return "\"" + flat + "\"";
         }
 
         private void SetAllChoices(MergeChoice choice)
@@ -1903,18 +2143,17 @@ namespace YearGridWidget
             {
                 ConflictRow r = _rows[i];
                 MergeChoice c = _choices[r.DateKey];
-                bool loc = c == MergeChoice.KeepLocal;
-
-                r.BtnLocal.BackColor = loc ? ColorTranslator.FromHtml("#153520") : UiTheme.Surface;
-                r.BtnLocal.ForeColor = loc ? UiTheme.TextPrimary : UiTheme.TextMuted;
-                r.BtnLocal.FlatAppearance.BorderSize = loc ? 2 : 1;
-                r.BtnLocal.FlatAppearance.BorderColor = loc ? UiTheme.Accent : UiTheme.Border;
-
-                r.BtnIncoming.BackColor = !loc ? ColorTranslator.FromHtml("#172d47") : UiTheme.Surface;
-                r.BtnIncoming.ForeColor = !loc ? UiTheme.TextPrimary : UiTheme.TextMuted;
-                r.BtnIncoming.FlatAppearance.BorderSize = !loc ? 2 : 1;
-                r.BtnIncoming.FlatAppearance.BorderColor = !loc ? UiTheme.Info : UiTheme.Border;
+                r.BtnLocal.IsSelected = c == MergeChoice.KeepLocal;
+                r.BtnIncoming.IsSelected = c == MergeChoice.UseIncoming;
+                r.BtnLocal.Invalidate();
+                r.BtnIncoming.Invalidate();
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _appIcon != null) _appIcon.Dispose();
+            base.Dispose(disposing);
         }
     }
 }

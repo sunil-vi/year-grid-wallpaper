@@ -16,7 +16,7 @@ A lightweight Windows desktop widget that displays a GitHub-style activity grid 
   - Live Today square with whole-cell tint, bottom-to-top fill, and clockwise rounded-rect border ring.
   - Bold `HH:mm:ss` clock, 6-decimal year progress bar, and live Month / Today / Hour countdowns.
 - **Manual daily activity ratings & journal (tray menu & popups):**
-  - **Quick Rate & Note popup** (tray menu or **`Win+Alt+Y`** global hotkey) to rate any day and attach multiline notes without opening Notepad.
+  - **Quick Rate & Note popup** (tray menu or **`Ctrl+Alt+Y`** global hotkey, with fallback to `Win+Alt+Y` / `Ctrl+Shift+Y`) to rate any day and attach multiline notes without opening Notepad.
   - **Interactive Calendar & History viewer** to browse previous years, spot noted days, hover for details, and click any day to backfill ratings and notes.
   - **Stats & Year in Review popup** showing current & longest streaks, monthly average trend bars, rating distribution (`Rest`, `0`–`4`), strongest/weakest weekday, and year-over-year comparison.
   - Rate `Today`, `Yesterday`, or `Last 7 Days` (`4 · Peak`, `3 · Deep`, `2 · Good`, `1 · Low`, `0 · Missed`, or `Rest / Off` which preserves streaks).
@@ -110,7 +110,7 @@ Start-ScheduledTask -TaskName "YearGridWidget"
 ## Tray Menu
 
 Right-click the green grid icon in the Windows system tray to:
-- **Quick Rate & Note… (`Win+Alt+Y`)**, **Calendar & History…**, or **Stats & Year in Review…**
+- **Quick Rate & Note… (`Ctrl+Alt+Y`)**, **Calendar & History…**, or **Stats & Year in Review…**
 - Log **Today**, **Yesterday**, or **Last 7 Days** (each with **Add / Edit Note…**)
 - Toggle **Live Fill on Rated Today**
 - Configure **Reminders** (enabled toggle, snooze, multiple `HH:mm` times, Windows toast quick-rate buttons, test notification) or open **`activity.json`**

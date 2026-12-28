@@ -152,10 +152,16 @@ namespace YearGridWidget
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
         public const uint MOD_ALT = 0x0001;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
         public const uint MOD_WIN = 0x0008;
         public const uint MOD_NOREPEAT = 0x4000;
         public const int WM_HOTKEY = 0x0312;
+        public static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
 
         public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
@@ -2845,14 +2851,90 @@ namespace YearGridWidget
         }
     }
 
+    sealed class HotkeyMessageWindow : NativeWindow, IDisposable
+    {
+        private const int HotkeyId = 0x5947;
+        private readonly Action _onPressed;
+        private bool _registered;
+
+        public bool IsRegistered { get { return _registered; } }
+        public string ActiveShortcut { get; private set; }
+        public string LastError { get; private set; }
+
+        public HotkeyMessageWindow(Action onPressed)
+        {
+            _onPressed = onPressed;
+            ActiveShortcut = "";
+            LastError = "";
+
+            var cp = new CreateParams
+            {
+                Caption = "YearGridHotkeySink",
+                Parent = Native.HWND_MESSAGE
+            };
+            CreateHandle(cp);
+        }
+
+        public bool RegisterPreferred()
+        {
+            // Dedicated top-level message-only window (HWND_MESSAGE) receives WM_HOTKEY reliably,
+            // unlike a WS_CHILD window reparented into Progman.
+            var candidates = new[]
+            {
+                new { Label = "Ctrl+Alt+Y", Mods = Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, Key = (uint)Keys.Y },
+                new { Label = "Win+Alt+Y", Mods = Native.MOD_WIN | Native.MOD_ALT | Native.MOD_NOREPEAT, Key = (uint)Keys.Y },
+                new { Label = "Ctrl+Shift+Y", Mods = Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_NOREPEAT, Key = (uint)Keys.Y }
+            };
+
+            var errs = new List<string>();
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                var c = candidates[i];
+                if (Native.RegisterHotKey(Handle, HotkeyId, c.Mods, c.Key))
+                {
+                    _registered = true;
+                    ActiveShortcut = c.Label;
+                    LastError = "";
+                    return true;
+                }
+                int code = Marshal.GetLastWin32Error();
+                errs.Add(c.Label + " (err " + code + ")");
+            }
+            LastError = string.Join(", ", errs.ToArray());
+            return false;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HotkeyId)
+            {
+                if (_onPressed != null) _onPressed();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            if (_registered && Handle != IntPtr.Zero)
+            {
+                try { Native.UnregisterHotKey(Handle, HotkeyId); } catch { }
+                _registered = false;
+            }
+            if (Handle != IntPtr.Zero)
+            {
+                try { DestroyHandle(); } catch { }
+            }
+        }
+    }
+
     sealed class DesktopWidgetForm : Form
     {
-        private const int HotkeyIdQuickRate = 0x5947;
-
         private readonly YearGridRenderer _renderer;
         private readonly ActivityStore _activity;
         private readonly ReminderScheduler _reminders = new ReminderScheduler();
         private readonly ToastHelper _toast = new ToastHelper();
+        private readonly HotkeyMessageWindow _hotkeySink;
         private readonly System.Windows.Forms.Timer _timer;
         private readonly NotifyIcon _tray;
         private readonly ContextMenuStrip _menu;
@@ -2887,7 +2969,6 @@ namespace YearGridWidget
         private bool _suspended = false;
         private bool _attached = false;
         private bool _backupBusy = false;
-        private bool _hotkeyRegistered = false;
         private int _lastMinute = -1;
         private bool? _iconRatedState = null;
         private Size _screenSize = Size.Empty;
@@ -2919,11 +3000,12 @@ namespace YearGridWidget
             _renderer = new YearGridRenderer();
             _renderer.SetActivityStore(_activity);
             _toast.ActionActivated += OnToastActionActivated;
+            _hotkeySink = new HotkeyMessageWindow(() => OpenQuickRate(DateTime.Now.Date));
 
             // Tray context menu
             _menu = new ContextMenuStrip();
             _miStatus = new ToolStripMenuItem("Year Grid Widget") { Enabled = false };
-            _miQuickRate = new ToolStripMenuItem("Quick Rate && Note… (Win+Alt+Y)", null, (s, e) => OpenQuickRate(DateTime.Now.Date));
+            _miQuickRate = new ToolStripMenuItem("Quick Rate && Note…", null, (s, e) => OpenQuickRate(DateTime.Now.Date));
             _miCalendar = new ToolStripMenuItem("Calendar && History…", null, (s, e) => OpenCalendar());
             _miStats = new ToolStripMenuItem("Stats && Year in Review…", null, (s, e) => OpenStats(DateTime.Now.Year));
             _miToday = new ToolStripMenuItem("Today");
@@ -3097,30 +3179,18 @@ namespace YearGridWidget
 
         private void RegisterGlobalHotkey()
         {
-            try
+            if (_hotkeySink.RegisterPreferred())
             {
-                _hotkeyRegistered = Native.RegisterHotKey(
-                    Handle,
-                    HotkeyIdQuickRate,
-                    Native.MOD_WIN | Native.MOD_ALT | Native.MOD_NOREPEAT,
-                    (uint)Keys.Y);
-                _miQuickRate.Text = _hotkeyRegistered
-                    ? "Quick Rate && Note… (Win+Alt+Y)"
-                    : "Quick Rate && Note…";
+                _miQuickRate.Text = "Quick Rate && Note… (" + _hotkeySink.ActiveShortcut + ")";
             }
-            catch
+            else
             {
-                _hotkeyRegistered = false;
+                _miQuickRate.Text = "Quick Rate && Note…";
             }
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HotkeyIdQuickRate)
-            {
-                OpenQuickRate(DateTime.Now.Date);
-                return;
-            }
             if (m.Msg == Native.WM_NCHITTEST)
             {
                 m.Result = new IntPtr(Native.HTTRANSPARENT);
@@ -3277,7 +3347,7 @@ namespace YearGridWidget
             string title = isTest ? "Year Grid Reminder (Test)" : (reason == "snooze" ? "Reminder (Snoozed)" : "Log today's focus");
             string body = isTest
                 ? "Pick a rating below, open the note popup, or snooze."
-                : "Rate today (Rest or 0–4) or open the note popup (Win+Alt+Y).";
+                : "Rate today (Rest or 0–4) or open the note popup" + (_hotkeySink.IsRegistered ? " (" + _hotkeySink.ActiveShortcut + ")." : ".");
             bool canSnooze = _reminders.CanSnooze(_activity.MaxSnoozes);
 
             if (_activity.ToastActionsEnabled)
@@ -3365,12 +3435,16 @@ namespace YearGridWidget
             {
                 _quickRateForm.SetDate(date);
                 _quickRateForm.Show();
+                _quickRateForm.BringToFront();
+                Native.SetForegroundWindow(_quickRateForm.Handle);
                 _quickRateForm.Activate();
                 return;
             }
             _quickRateForm = new QuickRateForm(_activity, date, ApplyEntry);
             _quickRateForm.FormClosed += (s, e) => { _quickRateForm = null; };
             _quickRateForm.Show();
+            _quickRateForm.BringToFront();
+            Native.SetForegroundWindow(_quickRateForm.Handle);
             _quickRateForm.Activate();
         }
 
@@ -3380,12 +3454,16 @@ namespace YearGridWidget
             {
                 _calendarForm.RefreshData();
                 _calendarForm.Show();
+                _calendarForm.BringToFront();
+                Native.SetForegroundWindow(_calendarForm.Handle);
                 _calendarForm.Activate();
                 return;
             }
             _calendarForm = new CalendarForm(_activity, ApplyEntry, OpenQuickRate, OpenStats);
             _calendarForm.FormClosed += (s, e) => { _calendarForm = null; };
             _calendarForm.Show();
+            _calendarForm.BringToFront();
+            Native.SetForegroundWindow(_calendarForm.Handle);
             _calendarForm.Activate();
         }
 
@@ -3395,12 +3473,16 @@ namespace YearGridWidget
             {
                 _statsForm.SelectYear(year);
                 _statsForm.Show();
+                _statsForm.BringToFront();
+                Native.SetForegroundWindow(_statsForm.Handle);
                 _statsForm.Activate();
                 return;
             }
             _statsForm = new StatsForm(_activity, year);
             _statsForm.FormClosed += (s, e) => { _statsForm = null; };
             _statsForm.Show();
+            _statsForm.BringToFront();
+            Native.SetForegroundWindow(_statsForm.Handle);
             _statsForm.Activate();
         }
 
@@ -3409,16 +3491,21 @@ namespace YearGridWidget
             if (_remindersForm != null && !_remindersForm.IsDisposed)
             {
                 _remindersForm.Show();
+                _remindersForm.BringToFront();
+                Native.SetForegroundWindow(_remindersForm.Handle);
                 _remindersForm.Activate();
                 return;
             }
-            _remindersForm = new RemindersForm(_activity, _toast.IsCompiledWithWinRt, () => SendReminderNotification("test", true));
+            string hkLabel = _hotkeySink.IsRegistered ? _hotkeySink.ActiveShortcut : ("Unavailable (" + _hotkeySink.LastError + ")");
+            _remindersForm = new RemindersForm(_activity, _toast.IsCompiledWithWinRt, hkLabel, () => SendReminderNotification("test", true));
             _remindersForm.FormClosed += (s, e) =>
             {
                 _remindersForm = null;
                 UpdateMenuChecks();
             };
             _remindersForm.Show();
+            _remindersForm.BringToFront();
+            Native.SetForegroundWindow(_remindersForm.Handle);
             _remindersForm.Activate();
         }
 
@@ -4053,11 +4140,7 @@ namespace YearGridWidget
         {
             if (disposing)
             {
-                if (_hotkeyRegistered)
-                {
-                    try { Native.UnregisterHotKey(Handle, HotkeyIdQuickRate); } catch { }
-                    _hotkeyRegistered = false;
-                }
+                _hotkeySink.Dispose();
                 if (_quickRateForm != null && !_quickRateForm.IsDisposed) _quickRateForm.Dispose();
                 if (_calendarForm != null && !_calendarForm.IsDisposed) _calendarForm.Dispose();
                 if (_statsForm != null && !_statsForm.IsDisposed) _statsForm.Dispose();
