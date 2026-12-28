@@ -757,6 +757,7 @@ namespace YearGridWidget
 
         public bool NudgeEnabled { get; set; }
         public string ReminderTimes { get; set; }
+        public string FiredReminders { get; set; }
         public int SnoozeMinutes { get; set; }
         public int MaxSnoozes { get; set; }
         public bool ToastActionsEnabled { get; set; }
@@ -775,6 +776,7 @@ namespace YearGridWidget
             _prefsPath = prefsPath;
             NudgeEnabled = true;
             ReminderTimes = "21:30";
+            FiredReminders = "";
             SnoozeMinutes = 30;
             MaxSnoozes = 3;
             ToastActionsEnabled = true;
@@ -957,6 +959,7 @@ namespace YearGridWidget
                 var sb = new StringBuilder();
                 sb.AppendLine("nudge=" + (NudgeEnabled ? "1" : "0"));
                 sb.AppendLine("reminderTimes=" + (string.IsNullOrWhiteSpace(ReminderTimes) ? "21:30" : ReminderTimes.Trim()));
+                sb.AppendLine("firedReminders=" + (FiredReminders ?? ""));
                 sb.AppendLine("snoozeMinutes=" + Math.Max(5, Math.Min(240, SnoozeMinutes)).ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("maxSnoozes=" + Math.Max(0, Math.Min(10, MaxSnoozes)).ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("toastActionsEnabled=" + (ToastActionsEnabled ? "1" : "0"));
@@ -1567,6 +1570,8 @@ namespace YearGridWidget
                     if (string.Equals(k, "nudge", StringComparison.OrdinalIgnoreCase)) NudgeEnabled = v != "0";
                     else if (string.Equals(k, "reminderTimes", StringComparison.OrdinalIgnoreCase) && v.Length > 0)
                         ReminderTimes = ReminderScheduler.FormatTimes(ReminderScheduler.ParseTimes(v));
+                    else if (string.Equals(k, "firedReminders", StringComparison.OrdinalIgnoreCase))
+                        FiredReminders = v;
                     else if (string.Equals(k, "snoozeMinutes", StringComparison.OrdinalIgnoreCase))
                     {
                         int sm;
@@ -3224,6 +3229,8 @@ namespace YearGridWidget
         private bool _attached = false;
         private bool _backupBusy = false;
         private bool _needsPaintWhenUncovered = false;
+        private bool _taskExists = false;
+        private bool _taskEnabled = false;
         private int _lastMinute = -1;
         private readonly List<Rectangle> _pendingDirtyRects = new List<Rectangle>(8);
         private bool? _iconRatedState = null;
@@ -3253,6 +3260,8 @@ namespace YearGridWidget
             _activity = new ActivityStore(
                 Path.Combine(_appDir, "activity.json"),
                 Path.Combine(_appDir, "settings.ini"));
+            _reminders.LoadFiredState(_activity.FiredReminders, ActivityStore.DateKey(DateTime.Now));
+            RefreshScheduledTaskState();
             _renderer = new YearGridRenderer();
             _renderer.SetActivityStore(_activity);
             _toast.ActionActivated += OnToastActionActivated;
@@ -3669,6 +3678,11 @@ namespace YearGridWidget
             string reason;
             if (_reminders.ShouldFire(now, _activity.NudgeEnabled, _activity.HasToday(now), _activity.ReminderTimes, out reason))
             {
+                if (reason != "snooze")
+                {
+                    _activity.FiredReminders = _reminders.ExportFiredState();
+                    _activity.SavePrefs();
+                }
                 SendReminderNotification(reason, false);
             }
         }
@@ -4348,30 +4362,103 @@ namespace YearGridWidget
             _miReminders.Text = "Reminders (" + _activity.ReminderTimes.Replace(",", ", ") + ")";
             _miAutoBackup.Checked = _activity.AutoBackupEnabled;
             _miResolveConflict.Visible = _pendingConflictPlan != null;
-            _miStartup.Checked = File.Exists(_startupLnk);
+            _miStartup.Checked = (_taskExists && _taskEnabled) || File.Exists(_startupLnk);
             UpdateBackupStatusLabel();
+        }
+
+        private static bool RunSchtasks(string args, out string output)
+        {
+            output = "";
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = args,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = System.Diagnostics.Process.Start(psi))
+                {
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(5000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return false;
+                    }
+                    output = (stdout ?? "").Trim();
+                    return p.ExitCode == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void RefreshScheduledTaskState()
+        {
+            string stdout;
+            if (RunSchtasks("/Query /TN \"YearGridWidget\" /FO CSV /NH", out stdout) && !string.IsNullOrEmpty(stdout))
+            {
+                _taskExists = true;
+                _taskEnabled = stdout.IndexOf("\"Disabled\"", StringComparison.OrdinalIgnoreCase) < 0 &&
+                               stdout.IndexOf(",Disabled", StringComparison.OrdinalIgnoreCase) < 0;
+            }
+            else
+            {
+                _taskExists = false;
+                _taskEnabled = false;
+            }
         }
 
         private void ToggleStartup()
         {
-            if (File.Exists(_startupLnk))
+            RefreshScheduledTaskState();
+            bool currentlyEnabled = (_taskExists && _taskEnabled) || File.Exists(_startupLnk);
+
+            if (currentlyEnabled)
             {
-                File.Delete(_startupLnk);
+                if (File.Exists(_startupLnk))
+                {
+                    try { File.Delete(_startupLnk); } catch { }
+                }
+                if (_taskExists && _taskEnabled)
+                {
+                    string dummy;
+                    RunSchtasks("/Change /TN \"YearGridWidget\" /DISABLE", out dummy);
+                }
             }
             else
             {
-                string exePath = Application.ExecutablePath;
-                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-                object shell = Activator.CreateInstance(shellType);
-                object sc = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { _startupLnk });
-                Type scType = sc.GetType();
-                scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { exePath });
-                scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { Path.GetDirectoryName(exePath) });
-                scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { "Year Grid Live Wallpaper Widget" });
-                scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
-                Marshal.ReleaseComObject(sc);
-                Marshal.ReleaseComObject(shell);
+                if (_taskExists)
+                {
+                    // Avoid duplicate Startup shortcut when Task Scheduler manages auto-start
+                    if (File.Exists(_startupLnk))
+                    {
+                        try { File.Delete(_startupLnk); } catch { }
+                    }
+                    string dummy;
+                    RunSchtasks("/Change /TN \"YearGridWidget\" /ENABLE", out dummy);
+                }
+                else
+                {
+                    string exePath = Application.ExecutablePath;
+                    Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                    object shell = Activator.CreateInstance(shellType);
+                    object sc = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { _startupLnk });
+                    Type scType = sc.GetType();
+                    scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { exePath });
+                    scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { Path.GetDirectoryName(exePath) });
+                    scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { "Year Grid Live Wallpaper Widget" });
+                    scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+                    Marshal.ReleaseComObject(sc);
+                    Marshal.ReleaseComObject(shell);
+                }
             }
+            RefreshScheduledTaskState();
             UpdateMenuChecks();
         }
 

@@ -579,6 +579,30 @@ namespace YearGridWidget
             _snoozeCountToday = 0;
         }
 
+        public void LoadFiredState(string raw, string todayDateKey)
+        {
+            ResetForDay(todayDateKey);
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            string prefix = todayDateKey + "|";
+            string[] parts = raw.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string key = parts[i].Trim();
+                if (key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    _firedKeys.Add(key);
+                }
+            }
+        }
+
+        public string ExportFiredState()
+        {
+            if (_firedKeys.Count == 0) return "";
+            var list = new List<string>(_firedKeys);
+            list.Sort(StringComparer.Ordinal);
+            return string.Join(",", list.ToArray());
+        }
+
         public void ClearSnooze()
         {
             _snoozeUntil = null;
