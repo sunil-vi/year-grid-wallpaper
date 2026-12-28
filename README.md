@@ -2,6 +2,8 @@
 
 A lightweight Windows desktop widget that displays a GitHub-style activity grid for the current year, live passing time (`HH:mm:ss`, year/month/day/hour progress bars), and manual daily activity ratings — rendered directly behind desktop icons with **zero disk writes per second**.
 
+![Year Grid Wallpaper Preview](assets/social-preview.png)
+
 ## Features
 
 - **Native C# widget (`YearGridWidget.exe`, ~65 KB)** built with .NET Framework 4.8 (`csc.exe`), no external dependencies or runtime installs.

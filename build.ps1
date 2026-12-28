@@ -9,6 +9,7 @@ if (-not (Test-Path -LiteralPath $csc)) {
 $srcFiles = Get-ChildItem -LiteralPath (Join-Path $scriptDir "src") -Filter "*.cs" | Sort-Object Name | ForEach-Object { $_.FullName }
 $out = Join-Path $scriptDir "YearGridWidget.exe"
 
+$ico = Join-Path $scriptDir "assets\year-grid.ico"
 $argsList = @(
     "/nologo",
     "/target:winexe",
@@ -20,6 +21,9 @@ $argsList = @(
     "/r:System.Windows.Forms.dll",
     "/r:System.Web.Extensions.dll"
 )
+if (Test-Path -LiteralPath $ico) {
+    $argsList += "/win32icon:$ico"
+}
 
 $fxDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $winMdDir = "C:\Windows\System32\WinMetadata"
